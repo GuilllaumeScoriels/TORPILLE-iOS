@@ -15,6 +15,9 @@ import ImageIO
 
 extension Notification.Name {
     static let torpilleDidReceiveFCMToken = Notification.Name("torpilleDidReceiveFCMToken")
+    /// Publiées par l’écran d’une communauté (userInfo["communityId"]) pour le badge de l’icône.
+    static let torpilleCommunityDidOpen = Notification.Name("torpilleCommunityDidOpen")
+    static let torpilleCommunityDidClose = Notification.Name("torpilleCommunityDidClose")
 }
 
 enum PushRegistrationDiagnostics {
@@ -53,6 +56,13 @@ final class LocationService: NSObject, ObservableObject {
         super.init()
         manager.delegate = self
         manager.desiredAccuracy = kCLLocationAccuracyBest
+    }
+
+    /// Autorisation déjà accordée : permet une mise à jour automatique sans
+    /// jamais afficher la demande système en dehors d'une action de l'utilisateur.
+    var isAuthorized: Bool {
+        let status = manager.authorizationStatus
+        return status == .authorizedWhenInUse || status == .authorizedAlways
     }
 
     func requestPermissionIfNeeded() async throws {
@@ -128,17 +138,17 @@ final class AudioRecorderService: NSObject, ObservableObject, AVAudioRecorderDel
 
     func startRecording() async throws {
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playAndRecord, mode: .spokenAudio, options: [.defaultToSpeaker, .allowBluetooth])
+        try session.setCategory(.playAndRecord, mode: .spokenAudio, options: [.defaultToSpeaker, AVAudioSession.CategoryOptions(rawValue: 0x4) /* Bluetooth HFP */])
         try session.setActive(true)
 
-        switch session.recordPermission {
+        switch AVAudioApplication.shared.recordPermission {
         case .granted:
             break
         case .denied:
             throw TorpilleError.missingData("L'accès au microphone est refusé.")
         case .undetermined:
             let granted = await withCheckedContinuation { continuation in
-                session.requestRecordPermission { continuation.resume(returning: $0) }
+                AVAudioApplication.requestRecordPermission { continuation.resume(returning: $0) }
             }
             guard granted else {
                 throw TorpilleError.missingData("L'accès au microphone est nécessaire pour envoyer un vocal.")
@@ -434,7 +444,6 @@ final class VideoTransferService {
         }
 
         print("🔐 ensureAuthenticatedSession uid =", user.uid)
-        print("🔐 ensureAuthenticatedSession email =", user.email ?? "nil")
         do {
             let result = try await user.getIDTokenResult(forcingRefresh: false)
             print("✅ ensureAuthenticatedSession token refresh ok")
@@ -489,8 +498,10 @@ final class VideoTransferService {
         exporter.outputFileType = outputType
         exporter.shouldOptimizeForNetworkUse = true
 
+        let exportBox = UncheckedSendableBox(exporter)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            exporter.exportAsynchronously {
+            exportBox.value.exportAsynchronously {
+                let exporter = exportBox.value
                 switch exporter.status {
                 case .completed:
                     continuation.resume()
@@ -552,8 +563,7 @@ final class NotificationCenterService: NSObject, ObservableObject {
     @Published private(set) var communityJoinRequests: [CommunityJoinRequest] = []
     @Published private(set) var communities: [Community] = []
     @Published private(set) var preferencesByCommunityId: [String: CommunityNotificationPreference] = [:]
-    @Published var navigationTarget: String?
-    @Published var navigationCommunityId: String?
+    @Published var pendingNavigation: NotificationNavigation?
     @Published private(set) var notificationAuthorizationStatus: UNAuthorizationStatus = .notDetermined
     @Published private(set) var notificationSoundEnabled = false
     @Published private(set) var notificationLockScreenEnabled = false
@@ -576,6 +586,15 @@ final class NotificationCenterService: NSObject, ObservableObject {
     private var friendRemovalsRegistration: ListenerRegistration?
     private var incomingCommunityJoinRequestsRegistration: ListenerRegistration?
     private var outgoingCommunityJoinRequestsRegistration: ListenerRegistration?
+    // Badge de l’icône : communautés avec du nouveau non ouvertes (état tenu par le
+    // serveur dans users/{uid}/badge/state) + torpilles auxquelles répondre.
+    private var badgeStateRegistration: ListenerRegistration?
+    private var memberRegistrations: [String: ListenerRegistration] = [:]
+    private var unreadBadgeCommunityIds: Set<String> = []
+    private var pendingTorpilleCommunityIds: Set<String> = []
+    private var hasLoadedCommunitiesForBadge = false
+    private var activeCommunityId: String?
+    private var communityVisibilityObservers: [NSObjectProtocol] = []
     private var initialMessageIdsByCommunity: [String: Set<String>] = [:]
     private var initialTorpilleIdsByCommunity: [String: Set<String>] = [:]
     private var latestMessagesByCommunity: [String: [Message]] = [:]
@@ -608,6 +627,16 @@ final class NotificationCenterService: NSObject, ObservableObject {
                 await self.savePushToken(token)
             }
         }
+        communityVisibilityObservers = [
+            NotificationCenter.default.addObserver(forName: .torpilleCommunityDidOpen, object: nil, queue: .main) { [weak self] notification in
+                guard let communityId = notification.userInfo?["communityId"] as? String else { return }
+                Task { @MainActor in self?.communityDidOpen(communityId) }
+            },
+            NotificationCenter.default.addObserver(forName: .torpilleCommunityDidClose, object: nil, queue: .main) { [weak self] notification in
+                guard let communityId = notification.userInfo?["communityId"] as? String else { return }
+                Task { @MainActor in self?.communityDidClose(communityId) }
+            }
+        ]
     }
 
     var unreadCount: Int {
@@ -634,9 +663,21 @@ final class NotificationCenterService: NSObject, ObservableObject {
             guard let self else { return }
             DispatchQueue.main.async {
                 self.communities = values
+                self.hasLoadedCommunitiesForBadge = true
                 self.attachListeners(to: values)
+                self.applyBadgeCount()
             }
         }
+
+        badgeStateRegistration = db.collection("users").document(uid)
+            .collection("badge").document("state")
+            .addSnapshotListener { [weak self] snapshot, _ in
+                let unread = (snapshot?.data()?["unreadCommunities"] as? [String: Any]) ?? [:]
+                let ids = Set(unread.keys)
+                DispatchQueue.main.async {
+                    self?.handleBadgeState(ids)
+                }
+            }
 
         friendRequestsRegistration = db.collection("friendRequests")
             .whereField("toUid", isEqualTo: uid)
@@ -695,8 +736,6 @@ final class NotificationCenterService: NSObject, ObservableObject {
         pushRegistrationError = nil
         communities = []
         preferencesByCommunityId = [:]
-        navigationTarget = nil
-        navigationCommunityId = nil
     }
 
     private func stopListenersOnly() {
@@ -710,6 +749,13 @@ final class NotificationCenterService: NSObject, ObservableObject {
         friendRemovalsRegistration?.remove()
         incomingCommunityJoinRequestsRegistration?.remove()
         outgoingCommunityJoinRequestsRegistration?.remove()
+        badgeStateRegistration?.remove()
+        badgeStateRegistration = nil
+        memberRegistrations.values.forEach { $0.remove() }
+        memberRegistrations.removeAll()
+        unreadBadgeCommunityIds.removeAll()
+        pendingTorpilleCommunityIds.removeAll()
+        hasLoadedCommunitiesForBadge = false
         messageRegistrations.removeAll()
         torpilleRegistrations.removeAll()
         preferenceRegistrations.removeAll()
@@ -817,6 +863,11 @@ final class NotificationCenterService: NSObject, ObservableObject {
             latestMessagesByCommunity.removeValue(forKey: communityId)
         }
 
+        for communityId in Set(memberRegistrations.keys).subtracting(desiredIds) {
+            memberRegistrations[communityId]?.remove()
+            memberRegistrations.removeValue(forKey: communityId)
+            pendingTorpilleCommunityIds.remove(communityId)
+        }
         for communityId in currentTorpilleIds.subtracting(desiredIds) {
             torpilleRegistrations[communityId]?.remove()
             torpilleRegistrations.removeValue(forKey: communityId)
@@ -841,6 +892,9 @@ final class NotificationCenterService: NSObject, ObservableObject {
             }
             if torpilleRegistrations[communityId] == nil {
                 observeTorpilles(for: community)
+            }
+            if memberRegistrations[communityId] == nil {
+                observeMyMembership(communityId: communityId)
             }
         }
     }
@@ -929,7 +983,10 @@ final class NotificationCenterService: NSObject, ObservableObject {
             title: community.name,
             body: settingsChanged ? (message.text ?? "Paramètres de la communauté modifiés.") : messageNotificationBody(for: message),
             createdAt: message.createdAt?.dateValue() ?? Date(),
-            isRead: false
+            isRead: false,
+            deepLink: "communityDiscussion",
+            messageId: message.stableId,
+            torpilleId: message.torpilleId
         )
         insert(item)
     }
@@ -953,7 +1010,8 @@ final class NotificationCenterService: NSObject, ObservableObject {
             body: body,
             createdAt: torpille.createdAt?.dateValue() ?? Date(),
             isRead: false,
-            deepLink: "communityDiscussion"
+            deepLink: "communityDiscussion",
+            torpilleId: torpille.stableId
         )
         insert(item)
     }
@@ -1129,10 +1187,7 @@ final class NotificationCenterService: NSObject, ObservableObject {
         content.title = item.title
         content.body = item.body
         content.sound = .default
-        content.userInfo = [
-            "destination": item.deepLink,
-            "communityId": item.communityId
-        ]
+        content.userInfo = item.navigationPayload
 
         let request = UNNotificationRequest(
             identifier: item.id,
@@ -1178,9 +1233,16 @@ final class NotificationCenterService: NSObject, ObservableObject {
     }
 
     func resetForSignedOutUser() {
+        pendingNavigation = nil
         stop()
         clearAllNotifications()
+        UNUserNotificationCenter.current().setBadgeCount(0) { _ in }
         UserDefaults.standard.removeObject(forKey: itemsStorageKey)
+    }
+
+    func openNotification(_ item: AppNotificationItem) {
+        markAsRead(item.id)
+        pendingNavigation = NotificationNavigation(userInfo: item.navigationPayload)
     }
 
     func markAsRead(_ itemId: String) {
@@ -1343,11 +1405,82 @@ final class NotificationCenterService: NSObject, ObservableObject {
         notificationCenter.removeDeliveredNotifications(withIdentifiers: expiredIds)
     }
 
+    /// Badge de l’icône = communautés avec du nouveau pas encore ouvertes depuis la
+    /// notification + torpilles auxquelles répondre. Les autres notifications
+    /// (amis, demandes d’adhésion…) restent dans l’onglet Activité sans compter ici.
     private func applyBadgeCount() {
-        let count = unreadCount
-        Task { @MainActor in
-            UIApplication.shared.applicationIconBadgeNumber = count
+        // Tant que les communautés ne sont pas chargées, on garde le chiffre posé par
+        // la dernière notification (calculé par le serveur de la même façon).
+        guard startedUID != nil, hasLoadedCommunitiesForBadge else { return }
+        let communityIds = Set(communities.map(\.stableId))
+        let count = unreadBadgeCommunityIds.intersection(communityIds).count
+            + pendingTorpilleCommunityIds.intersection(communityIds).count
+        UNUserNotificationCenter.current().setBadgeCount(count) { _ in }
+    }
+
+    private func handleBadgeState(_ ids: Set<String>) {
+        unreadBadgeCommunityIds = ids
+        if let activeCommunityId, ids.contains(activeCommunityId) {
+            // Du nouveau est arrivé dans la communauté affichée : il est déjà vu.
+            markCommunitySeen(activeCommunityId)
+        } else {
+            applyBadgeCount()
         }
+    }
+
+    private func observeMyMembership(communityId: String) {
+        guard let uid = auth.currentUser?.uid, !uid.isEmpty else { return }
+        memberRegistrations[communityId] = db.collection("communities").document(communityId)
+            .collection("members").document(uid)
+            .addSnapshotListener { [weak self] snapshot, _ in
+                let pendingId = (snapshot?.data()?["pendingTorpilleId"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let hasPendingTorpille = !pendingId.isEmpty
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if hasPendingTorpille {
+                        self.pendingTorpilleCommunityIds.insert(communityId)
+                    } else {
+                        self.pendingTorpilleCommunityIds.remove(communityId)
+                    }
+                    self.applyBadgeCount()
+                }
+            }
+    }
+
+    private func communityDidOpen(_ communityId: String) {
+        activeCommunityId = communityId
+        markCommunitySeen(communityId)
+    }
+
+    private func communityDidClose(_ communityId: String) {
+        if activeCommunityId == communityId {
+            activeCommunityId = nil
+        }
+    }
+
+    private func markCommunitySeen(_ communityId: String) {
+        // Les notifications déjà vues de cette communauté quittent le Centre de notifications.
+        UNUserNotificationCenter.current().getDeliveredNotifications { delivered in
+            let identifiers = delivered
+                .filter { ($0.request.content.userInfo["communityId"] as? String) == communityId }
+                .map(\.request.identifier)
+            guard !identifiers.isEmpty else { return }
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: identifiers)
+        }
+        guard unreadBadgeCommunityIds.contains(communityId),
+              let uid = auth.currentUser?.uid, !uid.isEmpty else {
+            applyBadgeCount()
+            return
+        }
+        unreadBadgeCommunityIds.remove(communityId)
+        applyBadgeCount()
+        db.collection("users").document(uid).collection("badge").document("state")
+            .updateData([FieldPath(["unreadCommunities", communityId]): FieldValue.delete()]) { error in
+                if let error {
+                    print("🔔 badge update failed =", error)
+                }
+            }
     }
 
     deinit {
@@ -1374,9 +1507,16 @@ extension NotificationCenterService: UNUserNotificationCenterDelegate {
     ) {
         Task { @MainActor [weak self] in
             let userInfo = response.notification.request.content.userInfo
-            self?.navigationCommunityId = userInfo["communityId"] as? String
-            self?.navigationTarget = userInfo["destination"] as? String
+            self?.pendingNavigation = NotificationNavigation(userInfo: userInfo)
         }
         completionHandler()
     }
+}
+
+
+/// Transporte une référence non Sendable (ex. AVAssetExportSession) dans un callback
+/// d'AVFoundation. L'objet n'est utilisé que depuis ce callback, donc sans accès concurrent.
+struct UncheckedSendableBox<Value>: @unchecked Sendable {
+    let value: Value
+    init(_ value: Value) { self.value = value }
 }

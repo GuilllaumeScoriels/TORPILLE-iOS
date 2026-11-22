@@ -15,6 +15,7 @@
  */
 
 import Foundation
+import CoreLocation
 import SwiftUI
 import FirebaseAuth
 import FirebaseFirestore
@@ -95,6 +96,43 @@ enum DeviceLegalAcceptance {
     }
 
 }
+/// Maintien de la session après une mise à jour de l’app (22/11/2026).
+enum SessionPersistence {
+    static let completeProfileKeyPrefix = "profileComplete.account."
+
+    /// Erreurs Firebase Auth qui signifient que la session n’est plus valable.
+    /// Les erreurs réseau ou temporaires n’en font pas partie.
+    static func invalidatesSession(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        guard nsError.domain == AuthErrorDomain else { return false }
+        return [
+            AuthErrorCode.userNotFound.rawValue,
+            AuthErrorCode.userDisabled.rawValue,
+            AuthErrorCode.userTokenExpired.rawValue,
+            AuthErrorCode.invalidUserToken.rawValue
+        ].contains(nsError.code)
+    }
+
+    static func rememberCompleteProfile(_ isComplete: Bool, uid: String, in defaults: UserDefaults = .standard) {
+        guard !uid.isEmpty else { return }
+        defaults.set(isComplete, forKey: completeProfileKeyPrefix + uid)
+    }
+
+    static func hadCompleteProfile(uid: String, in defaults: UserDefaults = .standard) -> Bool {
+        !uid.isEmpty && defaults.bool(forKey: completeProfileKeyPrefix + uid)
+    }
+}
+
+/// Attestation de majorité : une simple déclaration demandée une seule fois,
+/// à l’inscription. Aucune vérification d’identité n’est demandée.
+enum AdultConfirmation {
+    static let keyPrefix = "adultConfirmedAt.account."
+
+    static func record(uid: String, in defaults: UserDefaults = .standard) {
+        guard !uid.isEmpty, defaults.object(forKey: keyPrefix + uid) == nil else { return }
+        defaults.set(Date(), forKey: keyPrefix + uid)
+    }
+}
 import UniformTypeIdentifiers
 
 private func isMissingProfileError(_ error: Error) -> Bool {
@@ -129,6 +167,7 @@ func formatResponseTime(_ seconds: Int64) -> String {
 enum AppRoute: Equatable {
     case splash
     case auth
+    case verifyEmail
     case profile
     case home
     case memories
@@ -138,13 +177,20 @@ enum AppRoute: Equatable {
     case communityInfo(String)
     case globalLeaderboard
     case notificationCenter
+
+    var acceptsNotificationNavigation: Bool {
+        switch self {
+        case .splash, .auth, .verifyEmail, .profile: return false
+        default: return true
+        }
+    }
 }
 
 @MainActor
 final class AppRootViewModel: ObservableObject {
     @Published var route: AppRoute = .splash
     @Published var pendingJoinCommunityId: String?
-    private var pendingNotificationCommunityId: String?
+    @Published var communityNotificationFocus: NotificationNavigation?
     let env: AppEnvironment
 
     init(env: AppEnvironment) {
@@ -160,45 +206,66 @@ final class AppRootViewModel: ObservableObject {
             return
         }
 
+        // Une acceptation enregistrée sur l’appareil vaut pour le compte connecté :
+        // une mise à jour de l’app ne doit jamais redemander la connexion.
+        if !DeviceLegalAcceptance.hasAcceptedCurrentVersion {
+            DeviceLegalAcceptance.bindToCurrentAccount()
+        }
         guard DeviceLegalAcceptance.hasAcceptedCurrentVersion else {
             env.notificationCenterService.stop()
             route = .auth
             return
         }
 
-        async let initialProfile = env.userRepository.getMeOrThrow()
         do {
             try await env.authRepository.reloadCurrentUser()
             try await env.authRepository.refreshIDToken(forcingRefresh: false)
         } catch {
-            env.notificationCenterService.stop()
-            route = .auth
-            return
+            // Réseau lent ou absent au premier lancement après une mise à jour :
+            // on garde la session enregistrée. Seul un compte réellement invalide
+            // (supprimé, désactivé, jeton révoqué) renvoie vers la connexion.
+            if SessionPersistence.invalidatesSession(error) {
+                env.notificationCenterService.stop()
+                try? env.authRepository.signOut()
+                route = .auth
+                return
+            }
         }
 
         guard env.authRepository.isCurrentUserEmailVerified else {
             env.notificationCenterService.stop()
-            do {
-                try env.authRepository.signOut()
-            } catch {}
-            route = .auth
+            route = .verifyEmail
             return
         }
 
         env.notificationCenterService.start()
+        async let initialProfile = env.userRepository.getMeOrThrow()
 
         do {
-            let me = try await initialProfile
-            if let communityId = pendingNotificationCommunityId, me.hasRequiredIdentity {
-                pendingNotificationCommunityId = nil
-                route = .community(communityId)
-            } else if let communityId = pendingJoinCommunityId, me.hasRequiredIdentity {
+            let me: UserProfile
+            do {
+                me = try await initialProfile
+            } catch let error where !isMissingProfileError(error) {
+                // Une seule nouvelle tentative avant de décider (réseau au démarrage).
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                me = try await env.userRepository.getMeOrThrow()
+            }
+            SessionPersistence.rememberCompleteProfile(me.hasRequiredIdentity, uid: uid)
+            if let communityId = pendingJoinCommunityId, me.hasRequiredIdentity {
                 route = .join(communityId)
             } else {
                 route = me.hasRequiredIdentity ? .home : .profile
             }
         } catch {
-            route = isMissingProfileError(error) ? .profile : .auth
+            if isMissingProfileError(error) {
+                route = .profile
+            } else if SessionPersistence.hadCompleteProfile(uid: uid) {
+                // Profil déjà complet sur cet appareil : on reste connecté, les écrans
+                // se rechargeront quand le réseau reviendra.
+                route = pendingJoinCommunityId.map { AppRoute.join($0) } ?? .home
+            } else {
+                route = .auth
+            }
         }
     }
 
@@ -213,7 +280,7 @@ final class AppRootViewModel: ObservableObject {
             return
         }
 
-        guard route != .auth, route != .splash else { return }
+        guard route != .auth, route != .splash, route != .verifyEmail else { return }
         Task {
             await resumePendingJoinIfPossible()
         }
@@ -228,13 +295,18 @@ final class AppRootViewModel: ObservableObject {
     /// Otherwise a successful Firebase login can appear to do nothing.
     func finishAuthentication() async throws {
         guard DeviceLegalAcceptance.hasAcceptedCurrentVersion,
-              !env.authRepository.currentUID.isEmpty,
-              env.authRepository.isCurrentUserEmailVerified else {
+              !env.authRepository.currentUID.isEmpty else {
             throw TorpilleError.notAuthenticated
+        }
+        guard env.authRepository.isCurrentUserEmailVerified else {
+            env.notificationCenterService.stop()
+            route = .verifyEmail
+            return
         }
         do {
             let me = try await env.userRepository.getMeOrThrow()
             try Task.checkCancellation()
+            env.notificationCenterService.start()
             if !me.hasRequiredIdentity {
                 route = .profile
             } else if let communityId = pendingJoinCommunityId {
@@ -244,8 +316,9 @@ final class AppRootViewModel: ObservableObject {
             }
         } catch {
             try Task.checkCancellation()
-            if isMissingProfileError(error) { route = .profile }
-            else { throw error }
+            guard isMissingProfileError(error) else { throw error }
+            env.notificationCenterService.start()
+            route = .profile
         }
     }
 
@@ -265,18 +338,17 @@ final class AppRootViewModel: ObservableObject {
         route = .notificationCenter
     }
 
-    func openCommunityFromNotification(_ communityId: String) {
+    func openCommunityFromNotification(_ communityId: String, focus: NotificationNavigation? = nil) {
         let cleanCommunityId = communityId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanCommunityId.isEmpty else { return }
-        pendingNotificationCommunityId = cleanCommunityId
-        guard route != .auth, route != .splash, route != .profile else { return }
+        guard route.acceptsNotificationNavigation else { return }
         guard DeviceLegalAcceptance.hasAcceptedCurrentVersion,
               env.authRepository.isCurrentUserEmailVerified,
               !env.authRepository.currentUID.isEmpty else {
             route = .auth
             return
         }
-        pendingNotificationCommunityId = nil
+        communityNotificationFocus = focus
         route = .community(cleanCommunityId)
     }
 
@@ -309,7 +381,8 @@ final class AuthViewModel: ObservableObject {
     @Published var isLoading = false
     @Published var error: String?
     @Published var infoMessage: String?
-
+    /// Attestation « 18 ans ou plus », demandée une seule fois, à l’inscription.
+    @Published var confirmsAdult = false
     private let authRepository: AuthSessionManaging
     private let languageService: AppLanguageService
 
@@ -335,16 +408,6 @@ final class AuthViewModel: ObservableObject {
 
         run(onSuccess: onSuccess) {
             try await self.authRepository.signIn(email: cleanEmail, password: cleanPassword)
-            // signIn already returns a fresh user and ID token. Do not gate
-            // access on two redundant authentication network round trips.
-            guard self.authRepository.isCurrentUserEmailVerified else {
-                defer { try? self.authRepository.signOut() }
-                self.authRepository.setLanguageCode(self.languageService.firebaseAuthLanguageCode)
-                try await self.authRepository.sendEmailVerification()
-                throw TorpilleError.missingData(
-                    self.languageService.localizedEmailNotVerified(for: cleanEmail)
-                )
-            }
         }
     }
 
@@ -352,10 +415,14 @@ final class AuthViewModel: ObservableObject {
         run(onSuccess: onSuccess) { }
     }
 
-    func signUp(hasAcceptedRequiredDocuments: Bool, onSuccess: @escaping () -> Void) {
+    func signUp(hasAcceptedRequiredDocuments: Bool, onSuccess: @escaping () async throws -> Void) {
         guard !isLoading else { return }
         guard hasAcceptedRequiredDocuments && DeviceLegalAcceptance.hasAcceptedCurrentVersion else {
             error = languageService.phrase("Lis et accepte les règles EULA et la politique de confidentialité avant de continuer.")
+            return
+        }
+        guard confirmsAdult else {
+            error = languageService.phrase("Confirme que tu as 18 ans ou plus pour créer un compte.")
             return
         }
         guard let cleanEmail = validatedEmail() else { return }
@@ -370,30 +437,61 @@ final class AuthViewModel: ObservableObject {
             return
         }
 
-        run(onSuccess: {}) {
+        run(onSuccess: onSuccess) {
             do {
                 try await self.authRepository.signUp(email: cleanEmail, password: cleanPassword)
             } catch {
                 let authError = error as NSError
                 guard authError.domain == AuthErrorDomain,
                       authError.code == AuthErrorCode.emailAlreadyInUse.rawValue else { throw error }
-                // A repeated signup also renews verification for an existing account.
-                // Authenticate first so a different password cannot trigger an email.
                 try await self.authRepository.signIn(email: cleanEmail, password: cleanPassword)
             }
             DeviceLegalAcceptance.bindToCurrentAccount()
-            defer { try? self.authRepository.signOut() }
-            try Task.checkCancellation()
+            AdultConfirmation.record(uid: self.authRepository.currentUID)
+            do {
+                try Task.checkCancellation()
+                if !self.authRepository.isCurrentUserEmailVerified {
+                    self.authRepository.setLanguageCode(self.languageService.firebaseAuthLanguageCode)
+                    try await self.authRepository.sendEmailVerification()
+                    try Task.checkCancellation()
+                }
+            } catch {
+                try? self.authRepository.signOut()
+                throw error
+            }
+        }
+    }
+
+    func checkEmailVerification(refreshToken: @escaping () async throws -> Void, onVerified: @escaping () async throws -> Void) {
+        run(onSuccess: {}) {
             try await self.authRepository.reloadCurrentUser()
             try Task.checkCancellation()
-            guard !self.authRepository.isCurrentUserEmailVerified else {
-                self.infoMessage = self.languageService.phrase("Ton adresse email est déjà vérifiée. Tu peux te connecter.")
+            guard self.authRepository.isCurrentUserEmailVerified else {
+                self.infoMessage = self.languageService.phrase("L’adresse n’est pas encore vérifiée.")
                 return
             }
+            try await refreshToken()
+            try Task.checkCancellation()
+            try await onVerified()
+        }
+    }
+
+    func resendVerificationEmail() {
+        run(onSuccess: {}) {
             self.authRepository.setLanguageCode(self.languageService.firebaseAuthLanguageCode)
             try await self.authRepository.sendEmailVerification()
             try Task.checkCancellation()
-            self.infoMessage = self.languageService.localizedVerificationEmailSent(to: cleanEmail)
+            self.infoMessage = self.languageService.phrase("E-mail de vérification envoyé.")
+        }
+    }
+
+    func changeAccount(onSignedOut: () -> Void) {
+        guard !isLoading else { return }
+        do {
+            try authRepository.signOut()
+            onSignedOut()
+        } catch {
+            self.error = userErrorMessage(error)
         }
     }
 
@@ -528,10 +626,10 @@ final class ProfileViewModel: ObservableObject {
     func acceptEULA() { acceptsEULA = true }
 
 
+    /// À la création du compte, seul le pseudo est demandé (22/11/2026).
+    /// Les autres informations s’ajoutent ensuite, si on le souhaite, depuis le profil.
     var canSubmitProfile: Bool {
-        !firstName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !lastName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !pseudo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !pseudo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && (selectedPhotoData != nil || !selectedProfileIcon.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             && acceptsRequiredDocuments
     }
@@ -578,7 +676,7 @@ final class ProfileViewModel: ObservableObject {
     }
 
     func showCompletionRequirement() {
-        error = "Complète obligatoirement ton prénom, ton nom et ton pseudo, puis accepte les règles EULA et la politique de confidentialité avant de continuer."
+        error = "Choisis un pseudo, puis accepte les règles EULA et la politique de confidentialité avant de continuer."
     }
 
     func cancelSetup(onDone: @escaping () -> Void) {
@@ -1021,6 +1119,11 @@ final class GlobalLeaderboardViewModel: ObservableObject {
     private var leaderboardRegistration: ListenerRegistration?
     private var communitiesRegistration: ListenerRegistration?
     private var allPlayers: [UserProfile] = []
+    /// XP en direct lu dans les communautés de l'utilisateur :
+    /// [communityId: [uid: xpInCommunity]]. Plus à jour que la copie stockée
+    /// dans les profils, qui n'est rafraîchie que par le serveur ou le joueur.
+    private var liveXPByCommunity: [String: [String: Int64]] = [:]
+    private var memberRegistrations: [String: ListenerRegistration] = [:]
 
     init(repo: UserRepository, authRepository: AuthRepository, communityRepository: CommunityRepository) {
         self.repo = repo
@@ -1069,6 +1172,7 @@ final class GlobalLeaderboardViewModel: ObservableObject {
                 self.availableCommunities = values
                 let validIds = Set(values.map(\.stableId))
                 self.selectedCommunityIds = self.selectedCommunityIds.intersection(validIds)
+                self.updateMemberListeners(for: validIds)
                 self.refreshPlayers()
             }
         }
@@ -1104,27 +1208,66 @@ final class GlobalLeaderboardViewModel: ObservableObject {
     }
 
     private func refreshPlayers() {
-        guard hasActiveCommunityFilter else {
-            players = allPlayers.sorted { lhs, rhs in
-                if lhs.effectiveTotalXP != rhs.effectiveTotalXP {
-                    return lhs.effectiveTotalXP > rhs.effectiveTotalXP
-                }
-                return lhs.pseudo.localizedCaseInsensitiveCompare(rhs.pseudo) == .orderedAscending
-            }
-            return
-        }
+        let profiles = Self.applyingLiveXP(liveXPByCommunity, to: allPlayers)
+        players = Self.rankedPlayers(profiles, selectedCommunityIds: selectedCommunityIds, currentUserId: currentUserId)
+    }
 
-        players = allPlayers
-            .filter { profile in
-                !selectedCommunityIds.isDisjoint(with: Set(profile.communityIds))
-            }
-            .sorted { lhs, rhs in
-                let lhsXP = displayedXP(for: lhs)
-                let rhsXP = displayedXP(for: rhs)
-                if lhsXP != rhsXP {
-                    return lhsXP > rhsXP
+    private func updateMemberListeners(for communityIds: Set<String>) {
+        let cleanIds = Set(communityIds.filter { !$0.isEmpty })
+        for communityId in Set(memberRegistrations.keys).subtracting(cleanIds) {
+            memberRegistrations[communityId]?.remove()
+            memberRegistrations.removeValue(forKey: communityId)
+            liveXPByCommunity.removeValue(forKey: communityId)
+        }
+        for communityId in cleanIds.subtracting(memberRegistrations.keys) {
+            memberRegistrations[communityId] = communityRepository.observeMembers(communityId) { [weak self] members in
+                DispatchQueue.main.async {
+                    guard let self, self.memberRegistrations[communityId] != nil else { return }
+                    var xpByUser: [String: Int64] = [:]
+                    for member in members {
+                        let uid = member.uid.isEmpty ? (member.documentId ?? "") : member.uid
+                        guard !uid.isEmpty else { continue }
+                        xpByUser[uid] = member.xpInCommunity
+                    }
+                    self.liveXPByCommunity[communityId] = xpByUser
+                    self.refreshPlayers()
                 }
-                return lhs.pseudo.localizedCaseInsensitiveCompare(rhs.pseudo) == .orderedAscending
+            }
+        }
+    }
+
+    /// Remplace, pour les communautés suivies en direct, l'XP stocké dans les
+    /// profils par l'XP réel des membres (ajoute l'appartenance si elle manque).
+    nonisolated static func applyingLiveXP(_ liveXPByCommunity: [String: [String: Int64]], to profiles: [UserProfile]) -> [UserProfile] {
+        guard !liveXPByCommunity.isEmpty else { return profiles }
+        return profiles.map { profile in
+            var updated = profile
+            for (communityId, xpByUser) in liveXPByCommunity {
+                if let xp = xpByUser[profile.uid] {
+                    updated.communityXP[communityId] = xp
+                    if !updated.communityIds.contains(communityId) {
+                        updated.communityIds.append(communityId)
+                    }
+                }
+            }
+            return updated
+        }
+    }
+
+    /// Classement affiché : profils avec pseudo, joueurs ayant choisi d'apparaître
+    /// (toujours l'utilisateur courant), filtrés par communauté si besoin, triés par XP.
+    nonisolated static func rankedPlayers(_ profiles: [UserProfile], selectedCommunityIds: Set<String>, currentUserId: String?) -> [UserProfile] {
+        profiles
+            .filter { !$0.pseudo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .filter { $0.isLeaderboardPublic || $0.uid == currentUserId }
+            .filter { selectedCommunityIds.isEmpty || !selectedCommunityIds.isDisjoint(with: Set($0.communityIds)) }
+            .sorted { lhs, rhs in
+                let lhsXP = LeaderboardXP.displayedXP(for: lhs, selectedCommunityIds: selectedCommunityIds)
+                let rhsXP = LeaderboardXP.displayedXP(for: rhs, selectedCommunityIds: selectedCommunityIds)
+                if lhsXP != rhsXP { return lhsXP > rhsXP }
+                let nameOrder = lhs.pseudo.localizedCaseInsensitiveCompare(rhs.pseudo)
+                if nameOrder != .orderedSame { return nameOrder == .orderedAscending }
+                return lhs.uid < rhs.uid
             }
     }
 
@@ -1139,6 +1282,7 @@ final class GlobalLeaderboardViewModel: ObservableObject {
     deinit {
         leaderboardRegistration?.remove()
         communitiesRegistration?.remove()
+        memberRegistrations.values.forEach { $0.remove() }
     }
 }
 
@@ -1509,8 +1653,40 @@ final class CommunityInfoViewModel: ObservableObject {
     }
 }
 
+/// Owns the recorded response until the server confirms its discussion message.
+@MainActor
+final class TorpilleResponseDraft: ObservableObject {
+    @Published private(set) var fileURL: URL?
+    @Published private(set) var pendingTorpilleId: String?
+    @Published private(set) var isSending = false
+
+    @discardableResult
+    func record(_ url: URL, pendingTorpilleId: String) -> Bool {
+        guard !isSending, !pendingTorpilleId.isEmpty,
+              FileManager.default.fileExists(atPath: url.path) else { return false }
+        if let oldURL = fileURL, oldURL != url {
+            try? FileManager.default.removeItem(at: oldURL)
+        }
+        fileURL = url
+        self.pendingTorpilleId = pendingTorpilleId
+        return true
+    }
+
+    func send(using sender: (URL, String) async -> Bool) async -> Bool {
+        guard !isSending, let fileURL, let pendingTorpilleId else { return false }
+        isSending = true
+        defer { isSending = false }
+        guard await sender(fileURL, pendingTorpilleId) else { return false }
+        try? FileManager.default.removeItem(at: fileURL)
+        self.fileURL = nil
+        self.pendingTorpilleId = nil
+        return true
+    }
+}
+
 @MainActor
 final class CommunityViewModel: ObservableObject {
+    @Published private(set) var notificationFocusedMessageId: String?
     @Published var isLoadingMessages = true
     @Published var community: Community?
     @Published var messages: [Message] = []
@@ -1518,7 +1694,7 @@ final class CommunityViewModel: ObservableObject {
     @Published var torpilleTargetMembers: [Member] = []
     @Published var myMember: Member?
     @Published var me: UserProfile?
-    @Published var unseenTorpilles: [Torpille] = []
+    @Published private(set) var unseenTorpilles: [Torpille] = []
     @Published var error: String?
     @Published var isSending = false
     @Published var infoMessage: String?
@@ -1531,12 +1707,17 @@ final class CommunityViewModel: ObservableObject {
     private let communityRepo: CommunityRepository
     private let userRepo: UserRepository
     private var communityRegistration: ListenerRegistration?
+    private var notificationLoadTask: Task<Void, Never>?
     private var messagesRegistration: ListenerRegistration?
     private var membersRegistration: ListenerRegistration?
     private var torpilleTargetMembersRegistration: ListenerRegistration?
     private var myMemberRegistration: ListenerRegistration?
     private var meRegistration: ListenerRegistration?
-    private var torpillesRegistration: ListenerRegistration?
+    private var storyCommunitiesRegistration: ListenerRegistration?
+    private var storyRegistrations: [String: [ListenerRegistration]] = [:]
+    private var storyMembers: [String: Member] = [:]
+    private var storyTorpilles: [String: [Torpille]] = [:]
+    private var storyGeneration = UUID()
     private var lastMarkedMessageTimestamp: Timestamp?
     private var didCaptureInitialConnectionDate = false
 
@@ -1545,14 +1726,14 @@ final class CommunityViewModel: ObservableObject {
         self.userRepo = userRepo
     }
 
-    func start(communityId: String) {
+    func start(communityId: String, notificationFocus: NotificationNavigation? = nil) {
         communityRegistration?.remove()
         messagesRegistration?.remove()
         membersRegistration?.remove()
         torpilleTargetMembersRegistration?.remove()
         myMemberRegistration?.remove()
         meRegistration?.remove()
-        torpillesRegistration?.remove()
+        startAccountStories()
         didCaptureInitialConnectionDate = false
         unreadReferenceDate = nil
         firstUnreadMessageId = nil
@@ -1564,11 +1745,32 @@ final class CommunityViewModel: ObservableObject {
         communityRegistration = communityRepo.observeCommunity(communityId) { [weak self] value in
             DispatchQueue.main.async { self?.community = value }
         }
-        messagesRegistration = communityRepo.observeMessages(communityId) { [weak self] values in
-            DispatchQueue.main.async {
-                self?.messages = values
-                self?.isLoadingMessages = false
-                self?.refreshUnreadMessages()
+        notificationFocusedMessageId = nil
+        isLoadingMessages = true
+        notificationLoadTask?.cancel()
+        notificationLoadTask = Task { [weak self] in
+            guard let self else { return }
+            var startingAt: Timestamp?
+            if let notificationFocus, notificationFocus.hasContentTarget {
+                do {
+                    let message = try await communityRepo.notificationMessage(communityId: communityId, target: notificationFocus)
+                    guard !Task.isCancelled else { return }
+                    startingAt = message?.createdAt
+                    notificationFocusedMessageId = message?.stableId
+                    if message == nil { infoMessage = "Ce contenu n’est plus disponible dans la discussion." }
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    self.error = userErrorMessage(error)
+                    infoMessage = "Impossible de retrouver le contenu de cette notification."
+                }
+            }
+            guard !Task.isCancelled else { return }
+            messagesRegistration = communityRepo.observeMessages(communityId, startingAt: startingAt) { [weak self] values in
+                DispatchQueue.main.async {
+                    self?.messages = values
+                    self?.isLoadingMessages = false
+                    self?.refreshUnreadMessages()
+                }
             }
         }
         membersRegistration = communityRepo.observeMembers(communityId) { [weak self] values in
@@ -1581,13 +1783,6 @@ final class CommunityViewModel: ObservableObject {
                 self?.torpilleTargetMembers = values
             }
         }
-        torpillesRegistration = communityRepo.observeRecentTorpilles(communityId) { [weak self] values in
-            DispatchQueue.main.async {
-                self?.unseenTorpilles = values
-                self?.refreshUnseenTorpilles()
-            }
-        }
-
         Task {
             do {
                 let initialMember = try await communityRepo.fetchMyMember(communityId: communityId)
@@ -1596,7 +1791,6 @@ final class CommunityViewModel: ObservableObject {
                         self.captureUnreadReferenceDate(from: initialMember)
                     }
                     self.myMember = initialMember
-                    self.refreshUnseenTorpilles()
                     self.refreshUnreadMessages()
                     self.observeMyMemberChanges(communityId: communityId)
                 }
@@ -1617,7 +1811,6 @@ final class CommunityViewModel: ObservableObject {
         myMemberRegistration = communityRepo.observeMyMember(communityId) { [weak self] value in
             DispatchQueue.main.async {
                 self?.myMember = value
-                self?.refreshUnseenTorpilles()
                 self?.refreshUnreadMessages()
             }
         }
@@ -1628,13 +1821,73 @@ final class CommunityViewModel: ObservableObject {
         didCaptureInitialConnectionDate = true
     }
 
-    private func refreshUnseenTorpilles() {
-        let myUID = me?.uid ?? communityRepo.currentUID
-        let lastSeen = myMember?.lastSeenTorpilleAt?.dateValue() ?? .distantPast
-        unseenTorpilles = unseenTorpilles
-            .filter { $0.fromUid != myUID }
-            .filter { ($0.createdAt?.dateValue() ?? .distantPast) > lastSeen }
-            .sorted { ($0.createdAt?.dateValue() ?? .distantPast) < ($1.createdAt?.dateValue() ?? .distantPast) }
+    private func startAccountStories() {
+        storyCommunitiesRegistration?.remove()
+        for registrations in storyRegistrations.values {
+            registrations.forEach { $0.remove() }
+        }
+        storyRegistrations.removeAll()
+        storyMembers.removeAll()
+        storyTorpilles.removeAll()
+        unseenTorpilles = []
+        let generation = UUID()
+        storyGeneration = generation
+        let uid = communityRepo.currentUID
+        guard !uid.isEmpty else { return }
+        storyCommunitiesRegistration = communityRepo.observeCommunitiesForMe { [weak self] communities in
+            DispatchQueue.main.async {
+                guard let self, self.storyGeneration == generation, self.communityRepo.currentUID == uid else { return }
+                self.updateStoryListeners(communities, generation: generation, uid: uid)
+            }
+        }
+    }
+
+    private func updateStoryListeners(_ communities: [Community], generation: UUID, uid: String) {
+        let communityIDs = Set(communities.map(\.stableId).filter { !$0.isEmpty })
+        for id in Set(storyRegistrations.keys).subtracting(communityIDs) {
+            storyRegistrations.removeValue(forKey: id)?.forEach { $0.remove() }
+            storyMembers.removeValue(forKey: id)
+            storyTorpilles.removeValue(forKey: id)
+        }
+        for community in communities {
+            let id = community.stableId
+            guard !id.isEmpty, storyRegistrations[id] == nil else { continue }
+            let membership = communityRepo.observeMyMember(id) { [weak self] member in
+                DispatchQueue.main.async {
+                    guard let self, self.storyGeneration == generation, self.storyRegistrations[id] != nil else { return }
+                    self.storyMembers[id] = member
+                    self.refreshUnseenTorpilles(for: uid)
+                }
+            }
+            let torpilles = communityRepo.observeRecentTorpilles(id) { [weak self] torpilles in
+                DispatchQueue.main.async {
+                    guard let self, self.storyGeneration == generation, self.storyRegistrations[id] != nil else { return }
+                    self.storyTorpilles[id] = torpilles.map { torpille in
+                        var story = torpille
+                        story.communityId = id
+                        story.communityName = community.name
+                        return story
+                    }
+                    self.refreshUnseenTorpilles(for: uid)
+                }
+            }
+            storyRegistrations[id] = [membership, torpilles].compactMap { $0 }
+        }
+        refreshUnseenTorpilles(for: uid)
+    }
+
+    private func refreshUnseenTorpilles(for uid: String) {
+        guard communityRepo.currentUID == uid else {
+            unseenTorpilles = []
+            return
+        }
+        unseenTorpilles = storyMembers.flatMap { communityID, member in
+            let lastSeen = member.lastSeenTorpilleAt?.dateValue() ?? .distantPast
+            return (storyTorpilles[communityID] ?? []).filter { torpille in
+                torpille.fromUid != uid && !torpille.toUid.isEmpty &&
+                    (torpille.createdAt?.dateValue() ?? .distantPast) > lastSeen
+            }
+        }.sorted { ($0.createdAt?.dateValue() ?? .distantPast) > ($1.createdAt?.dateValue() ?? .distantPast) }
     }
 
     private func refreshUnreadMessages() {
@@ -1659,23 +1912,23 @@ final class CommunityViewModel: ObservableObject {
         return pseudo
     }
 
-    func sendText(communityId: String, text: String) {
+    func sendText(communityId: String, text: String, replyToMessageId: String? = nil) async -> Bool {
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedText.isEmpty else { return }
-
+        guard !trimmedText.isEmpty else { return false }
         error = nil
         infoMessage = nil
-        Task {
-            do {
-                let senderPseudo = try await resolveSenderPseudo()
-                try await communityRepo.sendText(communityId: communityId, senderPseudo: senderPseudo, text: trimmedText)
-            } catch {
-                self.error = userErrorMessage(error)
-            }
+        do {
+            let senderPseudo = try await resolveSenderPseudo()
+            try await communityRepo.sendText(communityId: communityId, senderPseudo: senderPseudo,
+                                             text: trimmedText, replyToMessageId: replyToMessageId)
+            return true
+        } catch {
+            self.error = userErrorMessage(error)
+            return false
         }
     }
 
-    func sendCapturedMedia(communityId: String, fileURL: URL) {
+    func sendCapturedMedia(communityId: String, fileURL: URL, replyToMessageId: String? = nil) {
         error = nil
         infoMessage = nil
         isSending = true
@@ -1687,9 +1940,9 @@ final class CommunityViewModel: ObservableObject {
             do {
                 let senderPseudo = try await resolveSenderPseudo()
                 if isImageMedia(fileURL) {
-                    try await communityRepo.sendImageMessage(communityId: communityId, senderPseudo: senderPseudo, localFileURL: fileURL)
+                    try await communityRepo.sendImageMessage(communityId: communityId, senderPseudo: senderPseudo, localFileURL: fileURL, replyToMessageId: replyToMessageId)
                 } else {
-                    try await communityRepo.sendCapturedVideoMessage(communityId: communityId, senderPseudo: senderPseudo, localFileURL: fileURL)
+                    try await communityRepo.sendCapturedVideoMessage(communityId: communityId, senderPseudo: senderPseudo, localFileURL: fileURL, replyToMessageId: replyToMessageId)
                 }
             } catch {
                 self.error = userErrorMessage(error)
@@ -1697,7 +1950,7 @@ final class CommunityViewModel: ObservableObject {
         }
     }
 
-    func sendCapturedMediaBatch(communityId: String, fileURLs: [URL]) {
+    func sendCapturedMediaBatch(communityId: String, fileURLs: [URL], replyToMessageId: String? = nil) {
         guard !fileURLs.isEmpty else { return }
         error = nil
         infoMessage = nil
@@ -1714,13 +1967,15 @@ final class CommunityViewModel: ObservableObject {
                         try await communityRepo.sendImageMessage(
                             communityId: communityId,
                             senderPseudo: senderPseudo,
-                            localFileURL: fileURL
+                            localFileURL: fileURL,
+                            replyToMessageId: replyToMessageId
                         )
                     } else {
                         try await communityRepo.sendCapturedVideoMessage(
                             communityId: communityId,
                             senderPseudo: senderPseudo,
-                            localFileURL: fileURL
+                            localFileURL: fileURL,
+                            replyToMessageId: replyToMessageId
                         )
                     }
                     try? FileManager.default.removeItem(at: fileURL)
@@ -1735,7 +1990,7 @@ final class CommunityViewModel: ObservableObject {
         UTType(filenameExtension: fileURL.pathExtension)?.conforms(to: .image) == true
     }
 
-    func sendAudioMessage(communityId: String, fileURL: URL, durationSeconds: Double) {
+    func sendAudioMessage(communityId: String, fileURL: URL, durationSeconds: Double, replyToMessageId: String? = nil) {
         error = nil
         infoMessage = nil
         isSending = true
@@ -1750,7 +2005,8 @@ final class CommunityViewModel: ObservableObject {
                     communityId: communityId,
                     senderPseudo: senderPseudo,
                     localFileURL: fileURL,
-                    durationSeconds: durationSeconds
+                    durationSeconds: durationSeconds,
+                    replyToMessageId: replyToMessageId
                 )
             } catch {
                 self.error = userErrorMessage(error)
@@ -1792,42 +2048,38 @@ final class CommunityViewModel: ObservableObject {
         }
     }
 
-    func respond(communityId: String, fileURL: URL, nextTaggedMember: Member, publishToReels: Bool, tagX: Double, tagY: Double) {
-        guard let pendingTorpilleId = myMember?.pendingTorpilleId else { return }
-
+    func respond(communityId: String, fileURL: URL, pendingTorpilleId: String, nextTaggedMember: Member, publishToReels: Bool, tagX: Double, tagY: Double) async -> Bool {
+        guard !isSending else { return false }
+        guard !pendingTorpilleId.isEmpty else {
+            error = "Cette torpille ne peut plus recevoir de réponse."
+            return false
+        }
         error = nil
         infoMessage = nil
         isSending = true
-        Task {
-            defer {
-                self.isSending = false
-                try? FileManager.default.removeItem(at: fileURL)
-            }
-            do {
-                let senderPseudo = try await resolveSenderPseudo()
-                try await communityRepo.respondWithVideo(
-                    communityId: communityId,
-                    senderPseudo: senderPseudo,
-                    localFileURL: fileURL,
-                    pendingTorpilleId: pendingTorpilleId,
-                    nextTaggedUid: nextTaggedMember.uid,
-                    nextTaggedPseudo: nextTaggedMember.displayName,
-                    publishToReels: publishToReels,
-                    tagX: tagX,
-                    tagY: tagY
-                )
-                self.publishResponseToReels = false
-            } catch {
-                self.error = userErrorMessage(error)
-            }
+        defer { isSending = false }
+        do {
+            let senderPseudo = try await resolveSenderPseudo()
+            try await communityRepo.respondWithVideo(
+                communityId: communityId,
+                senderPseudo: senderPseudo,
+                localFileURL: fileURL,
+                pendingTorpilleId: pendingTorpilleId,
+                nextTaggedUid: nextTaggedMember.uid,
+                nextTaggedPseudo: nextTaggedMember.displayName,
+                publishToReels: publishToReels,
+                tagX: tagX,
+                tagY: tagY
+            )
+            publishResponseToReels = false
+            return true
+        } catch {
+            self.error = userErrorMessage(error)
+            return false
         }
     }
 
-    func markTorpillesSeen(communityId: String) {
-        markTorpillesSeen(communityId: communityId, upTo: nil)
-    }
-
-    func markTorpillesSeen(communityId: String, upTo timestamp: Timestamp?) {
+    func markTorpillesSeen(communityId: String, upTo timestamp: Timestamp) {
         Task {
             do {
                 try await communityRepo.markTorpillesSeen(communityId: communityId, upTo: timestamp)
@@ -1853,6 +2105,21 @@ final class CommunityViewModel: ObservableObject {
                 logDiagnostic(error)
             }
         }
+    }
+
+    /// Mention « Vu par » du dernier message : membres (hors auteur et moi) dont
+    /// le dernier passage dans la discussion couvre ce message, du premier au dernier lecteur.
+    var lastMessageSeenBy: (viewers: [Member], everyone: Bool) {
+        guard let last = messages.last, last.type != "system",
+              let createdAt = last.createdAt?.dateValue() else { return ([], false) }
+        let myUid = [me?.uid, myMember?.uid].compactMap { $0 }.first { !$0.isEmpty } ?? ""
+        let others = members.filter { !$0.uid.isEmpty && $0.uid != last.senderUid && $0.uid != myUid }
+        let viewers = others
+            .filter { ($0.lastSeenMessageAt?.dateValue() ?? .distantPast) >= createdAt }
+            .sorted {
+                ($0.lastSeenMessageAt?.dateValue() ?? .distantPast) < ($1.lastSeenMessageAt?.dateValue() ?? .distantPast)
+            }
+        return (viewers, !viewers.isEmpty && viewers.count == others.count && others.count > 3)
     }
 
     /// Toggles the current user's reaction: same emoji removes it, another one replaces it.
@@ -1901,6 +2168,23 @@ final class CommunityViewModel: ObservableObject {
                     savedByPseudo: saverPseudo
                 )
                 infoMessage = "Contenu enregistre dans la discussion."
+            } catch {
+                self.error = userErrorMessage(error)
+            }
+        }
+    }
+
+    func deleteMessage(communityId: String, message: Message) {
+        guard message.senderUid == me?.uid, !message.isDeleted else { return }
+        guard let messageId = message.id ?? message.documentId, !messageId.isEmpty else {
+            error = "Impossible de supprimer ce contenu."
+            return
+        }
+        error = nil
+        infoMessage = nil
+        Task {
+            do {
+                try await communityRepo.deleteMyMessage(communityId: communityId, messageId: messageId)
             } catch {
                 self.error = userErrorMessage(error)
             }
@@ -2025,13 +2309,17 @@ final class CommunityViewModel: ObservableObject {
     }
 
     deinit {
+        notificationLoadTask?.cancel()
         communityRegistration?.remove()
         messagesRegistration?.remove()
         membersRegistration?.remove()
         torpilleTargetMembersRegistration?.remove()
         myMemberRegistration?.remove()
         meRegistration?.remove()
-        torpillesRegistration?.remove()
+        storyCommunitiesRegistration?.remove()
+        for registrations in storyRegistrations.values {
+            registrations.forEach { $0.remove() }
+        }
     }
 }
 
@@ -2282,12 +2570,15 @@ final class MapViewModel: ObservableObject {
     @Published var selectedPublicProfile: UserProfile?
     @Published private(set) var isGhostMode: Bool
     @Published private(set) var isUpdatingGhostMode = false
+    /// Partage automatique accepté sur cet appareil et mode fantôme désactivé.
+    @Published private(set) var isAutoSharingEnabled: Bool
 
     private let repo: CommunityRepository
     private let userRepository: UserRepository
     private let locationService: LocationService
     private let languageService: AppLanguageService
     private var communitiesRegistration: ListenerRegistration?
+    private var locationPrivacyRegistration: ListenerRegistration?
     private var membersRegistration: ListenerRegistration?
     private var sharedCommunityRegistrations: [String: ListenerRegistration] = [:]
     private var memberUIDsByCommunity: [String: Set<String>] = [:]
@@ -2300,7 +2591,9 @@ final class MapViewModel: ObservableObject {
         self.userRepository = userRepository
         self.locationService = locationService
         self.languageService = languageService
-        self.isGhostMode = UserDefaults.standard.bool(forKey: Self.ghostModeStorageKey(for: repo.currentUID))
+        let ghost = UserDefaults.standard.bool(forKey: Self.ghostModeStorageKey(for: repo.currentUID))
+        self.isGhostMode = ghost
+        self.isAutoSharingEnabled = !ghost && AutoLocationSharing.isEnabled(for: repo.currentUID)
     }
 
     var currentUserId: String {
@@ -2312,6 +2605,7 @@ final class MapViewModel: ObservableObject {
         removeSharedCommunityListeners()
         memberUIDsByCommunity = [:]
         membersByCommunity = [:]
+        observeLocationPrivacy()
         // Opening the map never requests or publishes a location.
         communitiesRegistration = repo.observeCommunitiesForMe { [weak self] values in
             DispatchQueue.main.async {
@@ -2335,6 +2629,38 @@ final class MapViewModel: ObservableObject {
 
     }
 
+    private func observeLocationPrivacy() {
+        locationPrivacyRegistration?.remove()
+        let uid = currentUserId
+        guard !uid.isEmpty else { return }
+
+        locationPrivacyRegistration = userRepository.observeMe { [weak self] profile in
+            guard let profile else { return }
+            DispatchQueue.main.async {
+                guard let self, self.currentUserId == uid else { return }
+                self.applyGhostMode(profile.isGhostMode, for: uid)
+            }
+        }
+    }
+
+    private func applyGhostMode(_ enabled: Bool, for uid: String) {
+        isGhostMode = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.ghostModeStorageKey(for: uid))
+        if enabled {
+            myLocationAnnotation = nil
+            checkInDate = nil
+            hasPublishedMyLocation = false
+            isAutoSharingEnabled = false
+            AutoLocationSharing.setEnabled(false, for: uid)
+        }
+    }
+
+    /// Accord donné une fois : la position se met ensuite à jour toute seule
+    /// quand l'app est ouverte (voir LaunchLocationSyncViewModel).
+    func enableAutoSharing() {
+        checkIn(enablingSharing: true)
+    }
+
     func selectCommunity(_ communityId: String) {
         selectedCommunityId = communityId
         if communityId.isEmpty {
@@ -2345,9 +2671,9 @@ final class MapViewModel: ObservableObject {
         }
     }
 
-    /// Called only after the user confirms a single manual check-in.
-    func checkIn() {
-        guard !isUpdatingGhostMode else { return }
+    func checkIn(enablingSharing: Bool = false) {
+        let uid = currentUserId
+        guard !uid.isEmpty, !isUpdatingGhostMode, enablingSharing || isAutoSharingEnabled else { return }
         isUpdatingGhostMode = true
         error = nil
         Task {
@@ -2356,16 +2682,22 @@ final class MapViewModel: ObservableObject {
                 let location = try await locationService.currentLocation()
                 let knownCommunityIds = communities.map(\.stableId).filter { !$0.isEmpty }
                 let communityIds = knownCommunityIds.isEmpty ? (try await repo.myCommunityIds()) : knownCommunityIds
-                try await repo.setGhostMode(false, in: communityIds)
+                let profile = try? await userRepository.getMeOrThrow()
+                guard currentUserId == uid else { return }
+                if enablingSharing {
+                    try await repo.setGhostMode(false, in: communityIds)
+                    applyGhostMode(false, for: uid)
+                }
                 let didPublish = try await repo.updateMyLocation(in: communityIds, latitude: location.coordinate.latitude, longitude: location.coordinate.longitude)
-                guard didPublish else {
-                    self.isGhostMode = true
-                    self.myLocationAnnotation = nil
-                    self.hasPublishedMyLocation = false
-                    UserDefaults.standard.set(true, forKey: Self.ghostModeStorageKey(for: self.currentUserId))
+                guard currentUserId == uid else { return }
+                guard didPublish, !isGhostMode else {
+                    applyGhostMode(true, for: uid)
                     return
                 }
-                let profile = try? await userRepository.getMeOrThrow()
+                if enablingSharing {
+                    AutoLocationSharing.setEnabled(true, for: uid)
+                    isAutoSharingEnabled = true
+                }
                 let pseudo = profile?.pseudo.trimmingCharacters(in: .whitespacesAndNewlines)
                 let displayPseudo = (pseudo?.isEmpty == false ? pseudo : nil) ?? "Moi"
                 self.myLocationAnnotation = MapMemberAnnotation(
@@ -2376,14 +2708,19 @@ final class MapViewModel: ObservableObject {
                     subtitle: languageService.myCurrentLocationLabel,
                     photoUrl: profile?.photoUrl,
                     profileIcon: profile?.profileIcon,
-                    lastTorpilleTimeText: ""
+                    lastTorpilleTimeText: "",
+                    locationUpdatedAt: Date()
                 )
-                self.isGhostMode = false
                 self.checkInDate = Date()
                 self.locationDisplayDate = Date()
                 self.hasPublishedMyLocation = true
+                AutoLocationSharing.markPublished(for: self.currentUserId)
             } catch {
                 self.hasPublishedMyLocation = false
+                if !locationService.isAuthorized {
+                    self.isAutoSharingEnabled = false
+                    AutoLocationSharing.setEnabled(false, for: self.currentUserId)
+                }
                 self.error = userErrorMessage(error)
             }
         }
@@ -2394,6 +2731,8 @@ final class MapViewModel: ObservableObject {
         guard !isUpdatingGhostMode else { return }
         let previousValue = isGhostMode
         isGhostMode = enabled
+        isAutoSharingEnabled = false
+        AutoLocationSharing.setEnabled(false, for: currentUserId)
         myLocationAnnotation = nil
         checkInDate = nil
         hasPublishedMyLocation = false
@@ -2404,7 +2743,10 @@ final class MapViewModel: ObservableObject {
         Task {
             defer { isUpdatingGhostMode = false }
             do {
-                let communityIds = communities.map(\.stableId).filter { !$0.isEmpty }
+                // Carte pas encore chargée : on retire quand même la position de
+                // toutes les adhésions, pas seulement du profil.
+                let knownCommunityIds = communities.map(\.stableId).filter { !$0.isEmpty }
+                let communityIds = knownCommunityIds.isEmpty ? (try await repo.myCommunityIds()) : knownCommunityIds
                 try await repo.setGhostMode(enabled, in: communityIds)
             } catch {
                 isGhostMode = previousValue
@@ -2479,11 +2821,14 @@ final class MapViewModel: ObservableObject {
     }
 
     var annotations: [MapMemberAnnotation] {
+        // Comme Snap Map : chaque membre reste affiché à sa dernière position
+        // enregistrée, avec l'heure de cette mise à jour. Le mode fantôme
+        // efface la position côté serveur, elle disparaît donc d'elle-même.
         var values = filteredMembers.compactMap { member -> MapMemberAnnotation? in
-            guard member.uid != currentUserId,
-                  let updatedAt = member.lastLocationUpdatedAt?.dateValue(),
-                  Self.isCheckInVisible(updatedAt, at: locationDisplayDate) else { return nil }
-            guard let latitude = member.lastLatitude, let longitude = member.lastLongitude else { return nil }
+            if member.uid == currentUserId && (myLocationAnnotation != nil || isGhostMode) { return nil }
+            guard let updatedAt = member.lastLocationUpdatedAt?.dateValue() else { return nil }
+            guard let latitude = member.lastLatitude, let longitude = member.lastLongitude,
+                  CLLocationCoordinate2DIsValid(CLLocationCoordinate2D(latitude: latitude, longitude: longitude)) else { return nil }
             return MapMemberAnnotation(
                 id: member.id,
                 pseudo: member.displayName,
@@ -2495,28 +2840,28 @@ final class MapViewModel: ObservableObject {
                 ),
                 photoUrl: member.photoUrl,
                 profileIcon: member.profileIcon,
-                lastTorpilleTimeText: member.mapLastTorpilleTimeText
+                lastTorpilleTimeText: member.mapLastTorpilleTimeText,
+                locationUpdatedAt: updatedAt
             )
         }
-        if let myLocationAnnotation, let checkInDate,
-           Self.isCheckInVisible(checkInDate, at: locationDisplayDate) {
+        if let myLocationAnnotation, checkInDate != nil {
             values.removeAll { $0.id == myLocationAnnotation.id }
             values.append(myLocationAnnotation)
         }
         return values
     }
 
+    /// Écart d'horloge toléré entre appareils / serveur pour un pointage « dans le futur ».
+    static let clockSkewTolerance: TimeInterval = 5 * 60
+
     static func isCheckInVisible(_ date: Date, at now: Date) -> Bool {
         let age = now.timeIntervalSince(date)
-        return age >= 0 && age < 30 * 60
+        return age >= -clockSkewTolerance && age < 30 * 60
     }
 
     func updateLocationDisplayDate(_ date: Date) {
+        // Les positions ne périment plus : seule l'étiquette « il y a … » change.
         locationDisplayDate = date
-        if let checkInDate, !Self.isCheckInVisible(checkInDate, at: date) {
-            hasPublishedMyLocation = false
-            myLocationAnnotation = nil
-        }
     }
 
     func blockMapUser(_ annotation: MapMemberAnnotation) {
@@ -2531,7 +2876,7 @@ final class MapViewModel: ObservableObject {
         }
     }
 
-    private static func ghostModeStorageKey(for uid: String) -> String {
+    static func ghostModeStorageKey(for uid: String) -> String {
         "torpille.ghostMode.\(uid.isEmpty ? "anonymous" : uid)"
     }
 
@@ -2652,6 +2997,7 @@ final class MapViewModel: ObservableObject {
 
     deinit {
         communitiesRegistration?.remove()
+        locationPrivacyRegistration?.remove()
         membersRegistration?.remove()
         for registration in sharedCommunityRegistrations.values {
             registration.remove()
@@ -2666,23 +3012,66 @@ final class LaunchLocationSyncViewModel: ObservableObject {
 
     private let authRepository: AuthRepository
     private let repo: CommunityRepository
+    private let locationService: LocationService
     private var hasSyncedInThisSession = false
     private var lastPresenceSyncAt: Date?
+    private var isPublishingLocation = false
 
-    init(authRepository: AuthRepository, repo: CommunityRepository) {
+    init(authRepository: AuthRepository, repo: CommunityRepository, locationService: LocationService) {
         self.authRepository = authRepository
         self.repo = repo
+        self.locationService = locationService
+    }
+
+    /// Tant que l'app est au premier plan : publie la position à l'ouverture
+    /// puis toutes les 5 minutes, uniquement si l'utilisateur a activé le
+    /// partage automatique, n'est pas en mode fantôme et a déjà autorisé la
+    /// localisation (aucune demande système n'est affichée d'ici).
+    func runAutoLocationWhileActive() async {
+        while !Task.isCancelled {
+            await publishAutoLocationIfNeeded()
+            try? await Task.sleep(for: .seconds(AutoLocationSharing.minimumInterval))
+        }
+    }
+
+    func publishAutoLocationIfNeeded() async {
+        let uid = authRepository.currentUID
+        guard !uid.isEmpty, authRepository.isCurrentUserEmailVerified, !isPublishingLocation,
+              AutoLocationSharing.isEnabled(for: uid),
+              !UserDefaults.standard.bool(forKey: MapViewModel.ghostModeStorageKey(for: uid)),
+              locationService.isAuthorized,
+              AutoLocationSharing.isDue(for: uid) else { return }
+        isPublishingLocation = true
+        defer { isPublishingLocation = false }
+        do {
+            let location = try await locationService.currentLocation()
+            let communityIds = try await repo.myCommunityIds()
+            let didPublish = try await repo.updateMyLocation(
+                in: communityIds,
+                latitude: location.coordinate.latitude,
+                longitude: location.coordinate.longitude
+            )
+            if didPublish {
+                AutoLocationSharing.markPublished(for: uid)
+            } else {
+                // Mode fantôme activé depuis un autre appareil.
+                AutoLocationSharing.setEnabled(false, for: uid)
+                UserDefaults.standard.set(true, forKey: MapViewModel.ghostModeStorageKey(for: uid))
+            }
+        } catch {
+            logDiagnostic(error)
+        }
     }
 
     func syncOnAppOpenIfNeeded() async {
         guard !hasSyncedInThisSession else { return }
-        guard !authRepository.currentUID.isEmpty else { return }
+        guard !authRepository.currentUID.isEmpty, authRepository.isCurrentUserEmailVerified else { return }
         hasSyncedInThisSession = true
         await syncPresenceIfPossible()
     }
 
     func syncOnAppActive() async {
-        guard !authRepository.currentUID.isEmpty else { return }
+        guard !authRepository.currentUID.isEmpty, authRepository.isCurrentUserEmailVerified else { return }
         if let lastPresenceSyncAt, Date().timeIntervalSince(lastPresenceSyncAt) < 60 {
             return
         }
@@ -2702,9 +3091,8 @@ final class LaunchLocationSyncViewModel: ObservableObject {
             return
         }
 
-        // Location is requested only from the map experience or when the user
-        // explicitly disables ghost mode. Launching the app never causes a
-        // protected-resource prompt.
+        // The system location prompt is only shown from the map, when the user
+        // turns automatic sharing on. Launching the app never causes a prompt.
     }
 }
 
@@ -2728,4 +3116,35 @@ final class HomeAnnouncementStore: ObservableObject {
 
     func stop() { registration?.remove(); registration = nil; announcements = [] }
     deinit { registration?.remove() }
+}
+
+
+/// Préférence « Partager ma position automatiquement », propre à chaque compte
+/// et à chaque appareil. Désactivée par défaut : rien n'est partagé sans accord.
+enum AutoLocationSharing {
+    static let minimumInterval: TimeInterval = 5 * 60
+
+    private static func enabledKey(_ uid: String) -> String { "torpille.autoLocation.\(uid)" }
+    private static func lastPublishKey(_ uid: String) -> String { "torpille.autoLocation.last.\(uid)" }
+
+    static func isEnabled(for uid: String) -> Bool {
+        !uid.isEmpty && UserDefaults.standard.bool(forKey: enabledKey(uid))
+    }
+
+    static func setEnabled(_ enabled: Bool, for uid: String) {
+        guard !uid.isEmpty else { return }
+        UserDefaults.standard.set(enabled, forKey: enabledKey(uid))
+    }
+
+    static func markPublished(for uid: String, at date: Date = Date()) {
+        guard !uid.isEmpty else { return }
+        UserDefaults.standard.set(date.timeIntervalSince1970, forKey: lastPublishKey(uid))
+    }
+
+    static func isDue(for uid: String, now: Date = Date()) -> Bool {
+        let last = UserDefaults.standard.double(forKey: lastPublishKey(uid))
+        guard last > 0 else { return true }
+        // Petite marge pour que la boucle de 5 min ne saute pas un tour.
+        return now.timeIntervalSince1970 - last >= minimumInterval - 15
+    }
 }

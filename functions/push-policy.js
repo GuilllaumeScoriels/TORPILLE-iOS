@@ -7,7 +7,10 @@ function shouldNotify(mode, directlyTargeted) {
   return mode === "all" || (mode === "mentionsOnly" && directlyTargeted);
 }
 
-function pushPayload(tokens, {title, body, data}, bundleId) {
+function pushPayload(tokens, {title, body, data}, bundleId, badge) {
+  const aps = {sound: "default"};
+  // Chiffre absolu calculé par badge-state.js ; absent = le badge actuel ne change pas.
+  if (Number.isInteger(badge) && badge >= 0) aps.badge = badge;
   return {
     tokens,
     notification: {title, body},
@@ -18,7 +21,7 @@ function pushPayload(tokens, {title, body, data}, bundleId) {
     },
     apns: {
       headers: {"apns-push-type": "alert", "apns-priority": "10", "apns-topic": bundleId},
-      payload: {aps: {sound: "default", badge: 1}},
+      payload: {aps},
     },
   };
 }

@@ -2,13 +2,18 @@ import SwiftUI
 import FirebaseCore
 import AVFoundation
 import PhotosUI
+import StoreKit
+import NaturalLanguage
+import Translation
 
 struct CommunityScreen: View {
     private static let bottomAnchorId = "community-bottom-anchor"
+    @Environment(\.requestReview) private var requestReview
 
     @StateObject private var vm: CommunityViewModel
     @ObservedObject private var languageService: AppLanguageService
     let communityId: String
+    let notificationFocus: NotificationNavigation?
     let onBack: () -> Void
     let onOpenInfo: () -> Void
 
@@ -16,6 +21,16 @@ struct CommunityScreen: View {
 
     @State private var hadMembership = false
     @State private var text = ""
+    @State private var replyingTo: Message?
+    // Traduction des messages vers la langue choisie dans l’app (comme sur Instagram).
+    @State private var translatedTexts: [String: String] = [:]
+    @State private var failedTranslationIds: Set<String> = []
+    @State private var translatingMessageId: String?
+    @State private var originalShownIds: Set<String> = []
+    @State private var translationRequest: MessageTranslationRequest?
+    @State private var showsLegacyTranslation = false
+    @State private var legacyTranslationText = ""
+    @State private var isSendingText = false
     @State private var selectedFileURL: URL?
     @State private var selectedLibraryMediaItems: [PhotosPickerItem] = []
     @State private var pendingCommunityVideoURL: URL?
@@ -23,7 +38,8 @@ struct CommunityScreen: View {
     @State private var communityVideoWasApproved = false
     @State private var communityVideoWasDiscarded = false
     @State private var torpilleFileURL: URL?
-    @State private var responseFileURL: URL?
+    @StateObject private var responseDraft = TorpilleResponseDraft()
+    @State private var recordingResponseToId: String?
     @State private var torpilleCapturePurpose: TorpilleCapturePurpose = .newTorpille
 
     @State private var playbackURL: URL?
@@ -45,21 +61,25 @@ struct CommunityScreen: View {
     @State private var showTorpilleCamera = false
     @State private var showTorpilleRecipientSheet = false
     @State private var torpilleRecipientQuery = ""
+    @State private var recipientForTagPlacement: Member?
     @State private var unseenPlaybackItems: [Torpille] = []
     @State private var unseenPlaybackIndex: Int?
-    @State private var unseenPlaybackLastSeenTimestamp: Timestamp?
+    @State private var unseenPlaybackSeenByCommunity: [String: Timestamp] = [:]
     @State private var unseenPlaybackLoadTask: Task<Void, Never>?
     @State private var unseenPlaybackGeneration = 0
     @State private var hasScrolledToBottomOnOpen = false
     @State private var hasPerformedInitialUnreadPositioning = false
     @State private var hasCompletedInitialPositioning = false
     @State private var isAtBottom = true
+    @State private var highlightedMessageId: String?
     @State private var reportingMessage: Message?
     @State private var messagePendingSenderBlock: Message?
+    @State private var messagePendingDeletion: Message?
     @FocusState private var isComposerFocused: Bool
 
-    init(env: AppEnvironment, communityId: String, onBack: @escaping () -> Void, onOpenInfo: @escaping () -> Void) {
+    init(env: AppEnvironment, communityId: String, notificationFocus: NotificationNavigation? = nil, onBack: @escaping () -> Void, onOpenInfo: @escaping () -> Void) {
         self.communityId = communityId
+        self.notificationFocus = notificationFocus
         self.onBack = onBack
         self.onOpenInfo = onOpenInfo
         _languageService = ObservedObject(wrappedValue: env.languageService)
@@ -124,17 +144,31 @@ struct CommunityScreen: View {
                                 }
 
                                 messageRow(message)
-                                    .id(message.stableId)
+                                    .overlay {
+                                        if highlightedMessageId == message.stableId {
+                                            RoundedRectangle(cornerRadius: 18).strokeBorder(Color.accentColor, lineWidth: 2)
+                                                .padding(.horizontal, 10).allowsHitTesting(false)
+                                        }
+                                    }
                                     .onAppear {
                                         handleMessageAppear(index: index)
                                     }
                                     .onDisappear {
                                         handleMessageDisappear(index: index)
                                     }
+
+                                if index == vm.messages.count - 1 {
+                                    let seenBy = vm.lastMessageSeenBy
+                                    if !seenBy.viewers.isEmpty {
+                                        SeenByIndicator(viewers: seenBy.viewers, everyone: seenBy.everyone,
+                                                        languageService: languageService)
+                                    }
+                                }
                             }
                             .listRowSeparator(.hidden)
                             .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
                             .listRowBackground(Color.clear)
+                            .id(message.stableId)
                         }
 
                         Color.clear
@@ -152,6 +186,9 @@ struct CommunityScreen: View {
                     .onChange(of: vm.firstUnreadMessageId) { _, _ in
                         guard !hasPerformedInitialUnreadPositioning else { return }
                         scrollOnOpen(using: proxy)
+                    }
+                    .onChange(of: vm.isLoadingMessages) { _, loading in
+                        if !loading { scrollOnOpen(using: proxy) }
                     }
                     .onChange(of: vm.messages.count) { oldCount, newCount in
                         handleMessagesCountChange(oldCount: oldCount, newCount: newCount, using: proxy)
@@ -184,6 +221,14 @@ struct CommunityScreen: View {
             bottomComposer
         }
         .simultaneousGesture(hideKeyboardGesture)
+        .background {
+            if #available(iOS 18.0, *) {
+                MessageTranslationHost(request: translationRequest) { messageId, translated in
+                    handleTranslationResult(messageId: messageId, translated: translated)
+                }
+            }
+        }
+        .modifier(LegacyTranslationPresentation(text: legacyTranslationText, isPresented: $showsLegacyTranslation))
         .onChange(of: vm.myMember?.uid) { _, uid in
             if uid != nil { hadMembership = true }
             else if hadMembership { onBack() }
@@ -193,9 +238,11 @@ struct CommunityScreen: View {
             hasPerformedInitialUnreadPositioning = false
             hasCompletedInitialPositioning = false
             isAtBottom = true
-            vm.start(communityId: communityId)
+            vm.start(communityId: communityId, notificationFocus: notificationFocus)
+            NotificationCenter.default.post(name: .torpilleCommunityDidOpen, object: nil, userInfo: ["communityId": communityId])
         }
         .onDisappear {
+            NotificationCenter.default.post(name: .torpilleCommunityDidClose, object: nil, userInfo: ["communityId": communityId])
             audioPlayer?.pause()
             audioPlayer = nil
             audioRecorder.discardRecording()
@@ -207,7 +254,7 @@ struct CommunityScreen: View {
                 showCommunityVideoConfirmation = true
             }
         }) {
-            CameraMediaPicker(selectedFileURL: $selectedFileURL, allowedTypes: .photoOnly)
+            CameraMediaPicker(selectedFileURL: $selectedFileURL, allowedTypes: .photoOnly, allowsSoundOnPhoto: true)
         }
         .sheet(isPresented: $showCommunityVideoCamera, onDismiss: {
             if pendingCommunityVideoURL != nil,
@@ -269,7 +316,8 @@ struct CommunityScreen: View {
                                 defer { isPreparingLibraryMedia = false }
                                 do {
                                     let mediaURLs = try await LibraryMediaLoader.loadFiles(from: mediaItems)
-                                    vm.sendCapturedMediaBatch(communityId: communityId, fileURLs: mediaURLs)
+                                    vm.sendCapturedMediaBatch(communityId: communityId, fileURLs: mediaURLs, replyToMessageId: replyingTo?.stableId)
+                                    replyingTo = nil
                                 } catch {
                                     vm.error = userErrorMessage(error)
                                 }
@@ -286,8 +334,11 @@ struct CommunityScreen: View {
             // Wait until the camera is dismissed before presenting another sheet.
             guard let torpilleFileURL else { return }
             if torpilleCapturePurpose == .response {
-                responseFileURL = torpilleFileURL
                 self.torpilleFileURL = nil
+                guard let pendingId = recordingResponseToId,
+                      responseDraft.record(torpilleFileURL, pendingTorpilleId: pendingId) else { return }
+                torpilleRecipientQuery = ""
+                showTorpilleRecipientSheet = true
             } else {
                 torpilleRecipientQuery = ""
                 showTorpilleRecipientSheet = true
@@ -307,6 +358,25 @@ struct CommunityScreen: View {
                     reportingMessage = nil
                 }
             )
+        }
+        .alert(languageService.phrase("Supprimer ce contenu ?"), isPresented: Binding(
+            get: { messagePendingDeletion != nil },
+            set: { if !$0 { messagePendingDeletion = nil } }
+        )) {
+            Button(languageService.phrase("Annuler"), role: .cancel) {
+                messagePendingDeletion = nil
+            }
+            Button(languageService.phrase("Supprimer"), role: .destructive) {
+                if let message = messagePendingDeletion {
+                    if replyingTo?.stableId == message.stableId {
+                        replyingTo = nil
+                    }
+                    vm.deleteMessage(communityId: communityId, message: message)
+                }
+                messagePendingDeletion = nil
+            }
+        } message: {
+            Text(languageService.phrase("Il sera supprimé pour tous les membres. Une mention indiquant que tu as supprimé un contenu restera visible dans la discussion."))
         }
         .alert(languageService.phrase("Bloquer cet utilisateur ?"), isPresented: Binding(
             get: { messagePendingSenderBlock != nil },
@@ -350,8 +420,12 @@ struct CommunityScreen: View {
                     tagX: playbackTagX,
                     tagY: playbackTagY,
                     allowsHoldToPause: unseenPlaybackIndex != nil,
-                    onTap: unseenPlaybackIndex == nil ? nil : { _ in
-                        advanceUnseenTorpillePlayback()
+                    onTap: unseenPlaybackIndex == nil ? nil : { region in
+                        if region == .left, let index = unseenPlaybackIndex, index > 0, !isLoadingMedia {
+                            scheduleUnseenTorpillePlayback(at: index - 1)
+                        } else if region == .right {
+                            advanceUnseenTorpillePlayback()
+                        }
                     },
                     onEnded: unseenPlaybackIndex == nil ? nil : {
                         advanceUnseenTorpillePlayback()
@@ -363,50 +437,32 @@ struct CommunityScreen: View {
             }
         }
         .sheet(isPresented: $showTorpilleRecipientSheet, onDismiss: {
-            if torpilleCapturePurpose == .newTorpille, vm.isSending == false, torpilleFileURL != nil {
+            recipientForTagPlacement = nil
+            torpilleRecipientQuery = ""
+            if torpilleCapturePurpose == .newTorpille, let fileURL = torpilleFileURL {
+                try? FileManager.default.removeItem(at: fileURL)
                 torpilleFileURL = nil
             }
         }) {
-            TorpilleRecipientSheet(
-                searchText: $torpilleRecipientQuery,
-                members: candidateMembers,
-                onCancel: {
-                    if torpilleCapturePurpose == .newTorpille {
-                        torpilleFileURL = nil
+            if let member = recipientForTagPlacement,
+               let fileURL = torpilleCapturePurpose == .response ? responseDraft.fileURL : torpilleFileURL {
+                TorpilleTagPlacementSheet(
+                    languageService: languageService,
+                    fileURL: fileURL,
+                    recipientName: member.displayName,
+                    onCancel: { showTorpilleRecipientSheet = false },
+                    onSend: { position in
+                        sendTorpille(to: member, at: position)
                     }
-                    torpilleRecipientQuery = ""
-                    showTorpilleRecipientSheet = false
-                },
-                onSelectMember: { member in
-                    if torpilleCapturePurpose == .response {
-                        guard let responseFileURL,
-                              vm.myMember?.pendingTorpilleId != nil else { return }
-                        vm.respond(
-                            communityId: communityId,
-                            fileURL: responseFileURL,
-                            nextTaggedMember: member,
-                            publishToReels: false,
-                            tagX: 0.5,
-                            tagY: 0.2
-                        )
-                        self.responseFileURL = nil
-                    } else {
-                        guard let torpilleFileURL else { return }
-                        vm.sendVideoTorpille(
-                            communityId: communityId,
-                            fileURL: torpilleFileURL,
-                            taggedMember: member,
-                            fallbackPseudoText: member.displayName,
-                            publishToReels: false,
-                            tagX: 0.5,
-                            tagY: 0.2
-                        )
-                        self.torpilleFileURL = nil
-                    }
-                    torpilleRecipientQuery = ""
-                    showTorpilleRecipientSheet = false
-                }
-            )
+                )
+            } else {
+                TorpilleRecipientSheet(
+                    searchText: $torpilleRecipientQuery,
+                    members: candidateMembers,
+                    onCancel: { showTorpilleRecipientSheet = false },
+                    onSelectMember: { recipientForTagPlacement = $0 }
+                )
+            }
         }
         .onChange(of: selectedFileURL) { _, newValue in
             guard let newValue else { return }
@@ -416,7 +472,8 @@ struct CommunityScreen: View {
                 communityVideoWasDiscarded = false
             } else if communityVideoWasApproved {
                 communityVideoWasApproved = false
-                vm.sendCapturedMedia(communityId: communityId, fileURL: newValue)
+                vm.sendCapturedMedia(communityId: communityId, fileURL: newValue, replyToMessageId: replyingTo?.stableId)
+                replyingTo = nil
             } else {
                 if !showCommunityLibrary {
                     showCommunityVideoCamera = false
@@ -441,7 +498,8 @@ struct CommunityScreen: View {
         showCommunityVideoConfirmation = false
         if let pendingURL = pendingCommunityVideoURL {
             pendingCommunityVideoURL = nil
-            vm.sendCapturedMedia(communityId: communityId, fileURL: pendingURL)
+            vm.sendCapturedMedia(communityId: communityId, fileURL: pendingURL, replyToMessageId: replyingTo?.stableId)
+            replyingTo = nil
         } else {
             communityVideoWasApproved = true
         }
@@ -503,12 +561,21 @@ struct CommunityScreen: View {
                 action()
             }
         }
+        // Retry once after List has laid out rows loaded from an older notification.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { action() }
     }
 
     private func scrollOnOpen(using proxy: ScrollViewProxy) {
-        guard !hasPerformedInitialUnreadPositioning else { return }
+        guard !hasPerformedInitialUnreadPositioning, !vm.isLoadingMessages else { return }
         hasPerformedInitialUnreadPositioning = true
-        scrollToBottom(using: proxy, animated: false)
+        if vm.notificationFocusedMessageId != nil,
+           let id = notificationFocus?.messageIdentifier(in: vm.messages) {
+            highlightedMessageId = id
+            isAtBottom = false
+            scrollToMessage(id, using: proxy, animated: false)
+        } else {
+            scrollToBottom(using: proxy, animated: false)
+        }
     }
 
     private func scrollToUnreadHeader(for messageId: String, using proxy: ScrollViewProxy, animated: Bool) {
@@ -658,6 +725,46 @@ struct CommunityScreen: View {
         }
     }
 
+    private func sendTorpille(to member: Member, at position: CGPoint) {
+        guard !vm.isSending, !responseDraft.isSending else { return }
+        if torpilleCapturePurpose == .response {
+            guard responseDraft.fileURL != nil else { return }
+            Task {
+                let succeeded = await responseDraft.send { fileURL, pendingId in
+                    await vm.respond(
+                        communityId: communityId,
+                        fileURL: fileURL,
+                        pendingTorpilleId: pendingId,
+                        nextTaggedMember: member,
+                        publishToReels: false,
+                        tagX: Double(position.x),
+                        tagY: Double(position.y)
+                    )
+                }
+                if succeeded {
+                    Haptics.success()
+                    if ReviewPrompt.shouldAskAfterSuccessfulResponse() {
+                        requestReview()
+                    }
+                }
+            }
+        } else {
+            guard let fileURL = torpilleFileURL else { return }
+            torpilleFileURL = nil
+            vm.sendVideoTorpille(
+                communityId: communityId,
+                fileURL: fileURL,
+                taggedMember: member,
+                fallbackPseudoText: member.displayName,
+                publishToReels: false,
+                tagX: Double(position.x),
+                tagY: Double(position.y)
+            )
+            Haptics.impact()
+        }
+        showTorpilleRecipientSheet = false
+    }
+
     private func pendingResponseBanner(from pendingFrom: String) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(languageService.phrase("Torpille en attente"))
@@ -666,7 +773,7 @@ struct CommunityScreen: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            if let responseFileURL {
+            if let responseFileURL = responseDraft.fileURL {
                 Text(languageService.readyVideoLabel(responseFileURL.lastPathComponent))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -674,9 +781,14 @@ struct CommunityScreen: View {
 
             HStack {
                 Button(languageService.phrase("Filmer la réponse")) {
+                    guard !vm.isSending, !responseDraft.isSending,
+                          let pendingId = vm.myMember?.pendingTorpilleId else { return }
+                    recordingResponseToId = pendingId
+                    torpilleFileURL = nil
                     torpilleCapturePurpose = .response
                     showTorpilleCamera = true
                 }
+                .disabled(vm.isSending || responseDraft.isSending)
                 .buttonStyle(.borderless)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
@@ -685,13 +797,12 @@ struct CommunityScreen: View {
                 .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
 
                 Button(languageService.phrase("Relancer vers")) {
-                    guard responseFileURL != nil,
-                          vm.myMember?.pendingTorpilleId != nil else { return }
+                    guard responseDraft.fileURL != nil, !responseDraft.isSending else { return }
                     torpilleCapturePurpose = .response
                     torpilleRecipientQuery = ""
                     showTorpilleRecipientSheet = true
                 }
-                .disabled(responseFileURL == nil || vm.myMember?.pendingTorpilleId == nil)
+                .disabled(responseDraft.fileURL == nil || responseDraft.isSending || vm.isSending)
             }
         }
         .padding(14)
@@ -705,6 +816,8 @@ struct CommunityScreen: View {
         if message.type == "system" {
             Text(message.text ?? "").font(.caption).foregroundStyle(.gray)
                 .multilineTextAlignment(.center).frame(maxWidth: .infinity).padding(.vertical, 3)
+        } else if message.isDeleted {
+            deletedMessageRow(message)
         } else {
         compactMessageRowContent(message)
             .contentShape(Rectangle())
@@ -712,9 +825,24 @@ struct CommunityScreen: View {
                 actionForMessage(message)?()
             }
             .contextMenu {
+                Button {
+                    replyingTo = message
+                    isComposerFocused = true
+                } label: {
+                    Label(languageService.phrase("Répondre"), systemImage: "arrowshape.turn.up.left")
+                }
+                .disabled(isSendingText)
+                if message.type == "text", message.text?.isEmpty == false, Self.canTranslateMessages {
+                    Button {
+                        translate(message)
+                    } label: {
+                        Label(languageService.phrase("Traduire"), systemImage: "translate")
+                    }
+                }
                 reactionMenuItems(for: message)
                 saveMenuItem(for: message)
                 safetyMenuItems(for: message)
+                ownMessageMenuItems(for: message)
             }
         }
     }
@@ -752,11 +880,23 @@ struct CommunityScreen: View {
                             .lineLimit(1)
                     }
 
+                    if let replyId = message.replyToMessageId {
+                        if let original = vm.messages.first(where: { $0.stableId == replyId }) {
+                            replyPreview(original)
+                        } else {
+                            Text(languageService.phrase("Message d’origine indisponible"))
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+
                     if message.type == "text", let text = message.text, !text.isEmpty {
-                        Text(text)
+                        let translated = translatedTexts[message.stableId]
+                        let showsTranslation = translated != nil && !originalShownIds.contains(message.stableId)
+                        Text(showsTranslation ? (translated ?? text) : text)
                             .font(.caption)
                             .foregroundColor(Color(red: 0.45, green: 0.72, blue: 1.0))
                             .fixedSize(horizontal: false, vertical: true)
+                        translationControl(for: message, text: text, showsTranslation: showsTranslation)
                     }
 
                     reactionChips(for: message)
@@ -889,6 +1029,121 @@ struct CommunityScreen: View {
                 Label(languageService.phrase("Bloquer cet utilisateur"), systemImage: "person.crop.circle.badge.xmark")
             }
         }
+    }
+
+    private static var canTranslateMessages: Bool {
+        if #available(iOS 17.4, *) { return true }
+        return false
+    }
+
+    private var translationTargetLanguage: String {
+        languageService.languageCode
+    }
+
+    /// Lien « Voir la traduction » sous un message écrit dans une autre langue.
+    @ViewBuilder
+    private func translationControl(for message: Message, text: String, showsTranslation: Bool) -> some View {
+        let id = message.stableId
+        if translatingMessageId == id {
+            HStack(spacing: 4) {
+                ProgressView().controlSize(.mini)
+                Text(languageService.phrase("Traduction…"))
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+        } else if failedTranslationIds.contains(id) {
+            Text(languageService.phrase("Traduction indisponible"))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        } else if translatedTexts[id] != nil {
+            Button(languageService.phrase(showsTranslation ? "Voir l’original" : "Voir la traduction")) {
+                if showsTranslation {
+                    originalShownIds.insert(id)
+                } else {
+                    originalShownIds.remove(id)
+                }
+            }
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .buttonStyle(.plain)
+        } else if Self.canTranslateMessages,
+                  MessageLanguageDetector.isForeign(text, comparedTo: translationTargetLanguage) {
+            Button(languageService.phrase("Voir la traduction")) {
+                translate(message)
+            }
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func translate(_ message: Message) {
+        let id = message.stableId
+        guard let text = message.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return }
+        if translatedTexts[id] != nil {
+            originalShownIds.remove(id)
+            return
+        }
+        if #available(iOS 18.0, *) {
+            failedTranslationIds.remove(id)
+            translatingMessageId = id
+            translationRequest = MessageTranslationRequest(messageId: id, text: text, targetLanguage: translationTargetLanguage)
+        } else {
+            // iOS 17.4 à 17.x : fenêtre de traduction d’Apple (vers la langue de l’iPhone).
+            legacyTranslationText = text
+            showsLegacyTranslation = true
+        }
+    }
+
+    private func handleTranslationResult(messageId: String, translated: String?) {
+        if translatingMessageId == messageId {
+            translatingMessageId = nil
+        }
+        if let translated, !translated.isEmpty {
+            translatedTexts[messageId] = translated
+            originalShownIds.remove(messageId)
+        } else {
+            failedTranslationIds.insert(messageId)
+        }
+    }
+
+    /// « Supprimer » pour ses propres messages, photos, vidéos et vocaux (pas les torpilles).
+    @ViewBuilder
+    private func ownMessageMenuItems(for message: Message) -> some View {
+        if let myUid = vm.me?.uid, !myUid.isEmpty, message.senderUid == myUid,
+           !isTorpilleMessage(message),
+           (message.torpilleId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            Divider()
+            Button(role: .destructive) {
+                messagePendingDeletion = message
+            } label: {
+                Label(languageService.phrase("Supprimer"), systemImage: "trash")
+            }
+        }
+    }
+
+    /// Mention laissée dans le fil à la place d’un contenu supprimé par son auteur.
+    private func deletedMessageRow(_ message: Message) -> some View {
+        let isMine = message.senderUid == vm.me?.uid
+        let text = isMine
+            ? languageService.phrase("Tu as supprimé un contenu.")
+            : "@\(message.senderPseudo) \(languageService.phrase("a supprimé un contenu."))"
+        return HStack(spacing: 6) {
+            Image(systemName: "trash")
+                .font(.caption2)
+            Text(text)
+                .font(.caption)
+                .italic()
+            if let createdAt = message.createdAt?.formattedHourMinute {
+                Text("· \(createdAt)")
+                    .font(.caption2)
+            }
+        }
+        .foregroundStyle(.secondary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 22)
+        .padding(.vertical, 6)
+        .accessibilityElement(children: .combine)
     }
 
     private func iconName(for message: Message) -> String {
@@ -1082,8 +1337,36 @@ struct CommunityScreen: View {
         }
     }
 
+    private func replyPreview(_ message: Message) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "arrowshape.turn.up.left.fill")
+            VStack(alignment: .leading, spacing: 2) {
+                Text("@\(message.senderPseudo)").fontWeight(.semibold)
+                Text(message.isDeleted ? languageService.phrase("Contenu supprimé") : message.type == "text" ? (message.text ?? "") :
+                     languageService.phrase(message.type == "image" ? "Photo" : message.type == "audio" ? "Message vocal" : "Vidéo"))
+                    .lineLimit(2)
+            }
+        }
+        .font(.caption2)
+        .foregroundStyle(.secondary)
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+    }
+
     private var bottomComposer: some View {
         VStack(spacing: 8) {
+            if let replyingTo {
+                HStack {
+                    replyPreview(replyingTo)
+                    Button { self.replyingTo = nil } label: {
+                        Image(systemName: "xmark.circle.fill")
+                    }
+                    .accessibilityLabel(languageService.phrase("Annuler la réponse"))
+                }
+                .padding(.horizontal)
+                .disabled(isSendingText)
+            }
             if isPreparingLibraryMedia || vm.isSending {
                 TorpilleLoadingView(languageService.phrase(isPreparingLibraryMedia ? "Chargement du média…" : "Envoi…"))
                     .frame(maxWidth: .infinity)
@@ -1126,12 +1409,21 @@ struct CommunityScreen: View {
                 TextField(languageService.phrase("Écrire un message…"), text: $text, axis: .vertical)
                     .lineLimit(1...4)
                     .focused($isComposerFocused)
+                    .disabled(isSendingText)
                     .layoutPriority(1)
                 Button {
                     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty else { return }
-                    vm.sendText(communityId: communityId, text: trimmed)
-                    text = ""
+                    guard !isSendingText else { return }
+                    isSendingText = true
+                    let replyId = replyingTo?.stableId
+                    Task {
+                        if await vm.sendText(communityId: communityId, text: trimmed, replyToMessageId: replyId) {
+                            text = ""
+                            replyingTo = nil
+                        }
+                        isSendingText = false
+                    }
                 } label: {
                     Image(systemName: "arrow.up.circle.fill")
                         .font(.title2)
@@ -1167,6 +1459,7 @@ struct CommunityScreen: View {
         .padding(.top, 10)
         .padding(.bottom, 12)
         .background(.regularMaterial)
+        .disabled(isSendingText)
     }
 
     private var pendingVoiceMessageBar: some View {
@@ -1230,9 +1523,11 @@ struct CommunityScreen: View {
             }
     }
 
+    /// Destinataires d’une torpille : classés selon l’XP gagnée dans CETTE
+    /// communauté (pas l’XP totale), du plus haut au plus bas.
     private var candidateMembers: [Member] {
         let myUID = vm.me?.uid
-        return vm.torpilleTargetMembers.filter { $0.uid != myUID }
+        return Member.sortedByCommunityXP(vm.torpilleTargetMembers.filter { $0.uid != myUID })
     }
 
     private func handleVoiceButton() {
@@ -1254,7 +1549,8 @@ struct CommunityScreen: View {
         guard let fileURL = audioRecorder.recordedFileURL else { return }
         let duration = audioRecorder.recordedDurationSeconds
         audioRecorder.clear()
-        vm.sendAudioMessage(communityId: communityId, fileURL: fileURL, durationSeconds: duration)
+        vm.sendAudioMessage(communityId: communityId, fileURL: fileURL, durationSeconds: duration, replyToMessageId: replyingTo?.stableId)
+        replyingTo = nil
     }
 
     @MainActor
@@ -1298,11 +1594,9 @@ struct CommunityScreen: View {
     @MainActor
     private func startUnseenTorpillePlayback() async {
         guard !vm.unseenTorpilles.isEmpty else { return }
-        unseenPlaybackItems = vm.unseenTorpilles.sorted {
-            ($0.createdAt?.dateValue() ?? .distantPast) < ($1.createdAt?.dateValue() ?? .distantPast)
-        }
+        unseenPlaybackItems = vm.unseenTorpilles
         unseenPlaybackIndex = nil
-        unseenPlaybackLastSeenTimestamp = nil
+        unseenPlaybackSeenByCommunity = [:]
         scheduleUnseenTorpillePlayback(at: 0)
     }
 
@@ -1341,9 +1635,14 @@ struct CommunityScreen: View {
                 playbackURL = url
                 playbackMediaType = .video
                 playbackTitle = torpille.taggedPseudo
-                playbackSender = torpille.fromPseudo.map { "@\($0)" }
+                playbackSender = [
+                    torpille.communityName,
+                    torpille.fromPseudo.map { "@\($0)" },
+                    "\(candidateIndex + 1)/\(unseenPlaybackItems.count)"
+                ].compactMap { $0 }.joined(separator: " · ")
                 playbackTagX = torpille.tagX
                 playbackTagY = torpille.tagY
+                markUnseenTorpilleSeen(torpille)
                 isLoadingMedia = false
                 return
             } catch {
@@ -1360,37 +1659,27 @@ struct CommunityScreen: View {
     @MainActor
     private func advanceUnseenTorpillePlayback() {
         guard !isLoadingMedia, let currentIndex = unseenPlaybackIndex else { return }
-        markUnseenTorpilleSeen(at: currentIndex)
         scheduleUnseenTorpillePlayback(at: currentIndex + 1)
     }
 
-    private func markUnseenTorpilleSeen(at index: Int) {
-        guard unseenPlaybackItems.indices.contains(index),
-              let timestamp = unseenPlaybackItems[index].createdAt else {
-            return
-        }
-
-        guard let currentTimestamp = unseenPlaybackLastSeenTimestamp else {
-            unseenPlaybackLastSeenTimestamp = timestamp
-            return
-        }
-
-        if timestamp.dateValue() > currentTimestamp.dateValue() {
-            unseenPlaybackLastSeenTimestamp = timestamp
-        }
+    private func markUnseenTorpilleSeen(_ torpille: Torpille) {
+        guard let timestamp = torpille.createdAt,
+              timestamp.dateValue() > (unseenPlaybackSeenByCommunity[torpille.communityId]?.dateValue() ?? .distantPast) else { return }
+        unseenPlaybackSeenByCommunity[torpille.communityId] = timestamp
     }
 
     private func finishUnseenTorpillePlaybackIfNeeded() {
-        let timestamp = unseenPlaybackLastSeenTimestamp
+        let seenByCommunity = unseenPlaybackSeenByCommunity
         unseenPlaybackLoadTask?.cancel()
         unseenPlaybackLoadTask = nil
         unseenPlaybackGeneration += 1
         unseenPlaybackItems = []
         unseenPlaybackIndex = nil
-        unseenPlaybackLastSeenTimestamp = nil
+        unseenPlaybackSeenByCommunity = [:]
         isLoadingMedia = false
-        guard let timestamp else { return }
-        vm.markTorpillesSeen(communityId: communityId, upTo: timestamp)
+        for (communityID, timestamp) in seenByCommunity {
+            vm.markTorpillesSeen(communityId: communityID, upTo: timestamp)
+        }
     }
 
     @MainActor
@@ -1456,6 +1745,86 @@ struct PlaybackContainer: Identifiable {
     let tagY: Double?
 
     var id: String { url.absoluteString }
+}
+
+private struct TorpilleTagPlacementSheet: View {
+    @ObservedObject var languageService: AppLanguageService
+    let fileURL: URL
+    let recipientName: String
+    let onCancel: () -> Void
+    let onSend: (CGPoint) -> Void
+
+    @State private var thumbnail: UIImage?
+    @State private var isLoading = true
+    @State private var position = CGPoint(x: 0.5, y: 0.2)
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                Text(languageService.phrase("Glisse le pseudo sur l’aperçu."))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal)
+
+                GeometryReader { geometry in
+                    ZStack {
+                        Color.black
+                        if let thumbnail {
+                            Image(uiImage: thumbnail)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: geometry.size.width, height: geometry.size.height)
+                                .accessibilityHidden(true)
+                        } else if isLoading {
+                            ProgressView().tint(.white)
+                        } else {
+                            Image(systemName: "video").foregroundStyle(.white)
+                        }
+
+                        Text("@\(recipientName)")
+                            .font(.headline)
+                            .lineLimit(1)
+                            .padding(8)
+                            .foregroundStyle(.white)
+                            .background(.black.opacity(0.65), in: Capsule())
+                            .position(
+                            x: max(30, min(geometry.size.width - 30, geometry.size.width * position.x)),
+                            y: max(30, min(geometry.size.height - 30, geometry.size.height * position.y))
+                        )
+                    }
+                    .clipped()
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0).onChanged { drag in
+                        guard geometry.size.width > 0, geometry.size.height > 0 else { return }
+                        position = CGPoint(
+                            x: min(1, max(0, drag.location.x / geometry.size.width)),
+                            y: min(1, max(0, drag.location.y / geometry.size.height))
+                        )
+                    })
+                }
+            }
+            .padding(.top, 12)
+            .navigationTitle(languageService.phrase("Positionner l’identifiant"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(languageService.phrase("Annuler"), action: onCancel)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(languageService.phrase("Envoyer")) { onSend(position) }
+                }
+            }
+        }
+        .task {
+            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: fileURL))
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: 720, height: 1280)
+            if let frame = try? await generator.image(at: .zero) {
+                thumbnail = UIImage(cgImage: frame.image)
+            }
+            isLoading = false
+        }
+    }
 }
 
 private struct TorpilleRecipientSheet: View {
@@ -1654,6 +2023,138 @@ struct ReportContentSheet: View {
                     }
                 }
             }
+        }
+    }
+}
+
+
+/// « Vu par Alice, Bob, Chloé et 4 autres » sous le dernier message, avec les
+/// premiers avatars seulement pour ne pas envahir l'écran.
+struct MessageTranslationRequest: Equatable {
+    let messageId: String
+    let text: String
+    let targetLanguage: String
+    let requestId = UUID()
+}
+
+/// Détecte (sur l’appareil) si un message est écrit dans une autre langue que celle de l’app.
+enum MessageLanguageDetector {
+    private static let cache = NSCache<NSString, NSNumber>()
+
+    static func isForeign(_ text: String, comparedTo targetLanguage: String) -> Bool {
+        let key = "\(targetLanguage)|\(text)" as NSString
+        if let cached = cache.object(forKey: key) {
+            return cached.boolValue
+        }
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(text)
+        var isForeign = false
+        if let language = recognizer.dominantLanguage,
+           let confidence = recognizer.languageHypotheses(withMaximum: 1)[language],
+           confidence >= 0.6,
+           text.count >= 4 {
+            isForeign = !language.rawValue.hasPrefix(targetLanguage)
+        }
+        cache.setObject(NSNumber(value: isForeign), forKey: key)
+        return isForeign
+    }
+}
+
+/// Traduit sur l’appareil avec le framework Translation d’Apple (iOS 18 et plus).
+@available(iOS 18.0, *)
+private struct MessageTranslationHost: View {
+    let request: MessageTranslationRequest?
+    let onResult: (String, String?) -> Void
+    @State private var configuration: TranslationSession.Configuration?
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .translationTask(configuration) { session in
+                guard let request else { return }
+                var translated: String?
+                do {
+                    translated = try await session.translate(request.text).targetText
+                } catch {
+                    translated = nil
+                }
+                let result = translated
+                await MainActor.run {
+                    onResult(request.messageId, result)
+                }
+            }
+            .onChange(of: request) { _, newValue in
+                guard let newValue else { return }
+                let target = Locale.Language(identifier: newValue.targetLanguage)
+                if configuration?.target == target {
+                    configuration?.invalidate()
+                } else {
+                    configuration = TranslationSession.Configuration(source: nil, target: target)
+                }
+            }
+    }
+}
+
+/// iOS 17.4 à 17.x : fenêtre de traduction d’Apple. Rien avant iOS 17.4.
+private struct LegacyTranslationPresentation: ViewModifier {
+    let text: String
+    @Binding var isPresented: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 17.4, *) {
+            content.translationPresentation(isPresented: $isPresented, text: text)
+        } else {
+            content
+        }
+    }
+}
+
+private struct SeenByIndicator: View {
+    let viewers: [Member]
+    let everyone: Bool
+    @ObservedObject var languageService: AppLanguageService
+
+    private static let maxShown = 3
+
+    var body: some View {
+        let shown = Array(viewers.prefix(Self.maxShown))
+        HStack(spacing: 6) {
+            HStack(spacing: -6) {
+                ForEach(shown, id: \.uid) { member in
+                    avatar(for: member)
+                        .overlay(Circle().stroke(Color(.systemBackground), lineWidth: 1.5))
+                }
+            }
+            Text(label(shown: shown))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .padding(.horizontal, 16)
+        .padding(.top, 2)
+        .padding(.bottom, 6)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(languageService.seenByLabel(names: viewers.map(\.displayName), totalCount: viewers.count, everyone: everyone, maxNames: viewers.count))
+    }
+
+    private func label(shown: [Member]) -> String {
+        languageService.seenByLabel(names: shown.map(\.displayName), totalCount: viewers.count,
+                                    everyone: everyone, maxNames: Self.maxShown)
+    }
+
+    @ViewBuilder
+    private func avatar(for member: Member) -> some View {
+        if member.photoUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
+            ProfileAvatarImageView(imageData: nil, photoURL: member.photoUrl,
+                                   fallbackSymbol: "person.crop.circle.fill", size: 16,
+                                   fallbackIcon: member.profileIcon)
+        } else if let icon = member.profileIcon, !icon.isEmpty {
+            EmojiAvatarView(profileIcon: icon, size: 16)
+        } else {
+            ProfileAvatarImageView(imageData: nil, photoURL: nil,
+                                   fallbackSymbol: "person.crop.circle.fill", size: 16)
         }
     }
 }

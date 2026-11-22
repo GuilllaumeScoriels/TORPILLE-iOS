@@ -1,0 +1,8 @@
+/* Textes localisés de l’Info.plist */
+"CFBundleDisplayName" = "Torpille";
+"CFBundleName" = "Torpille";
+"NSCameraUsageDescription" = "Torpille notar myndavélina þegar þú tekur mynd eða myndskeið. Efnið getur verið sent í samfélag og er þá sýnilegt meðlimum þess.";
+"NSContactsUsageDescription" = "Torpille notar símanúmer tengiliða sem þú leyfir til að finna fólk sem hefur kveikt á sýnileika. Nöfn eru ekki send og tengiliðaskráin þín er ekki geymd.";
+"NSLocationWhenInUseUsageDescription" = "Torpille notar staðsetningu þína aðeins ef þú kveikir á „Deila staðsetningu sjálfkrafa“ á kortinu. Hún er þá sýnd meðlimum samfélaganna þinna. Þú getur hætt hvenær sem er.";
+"NSMicrophoneUsageDescription" = "Torpille notar hljóðnemann þegar þú tekur upp talskilaboð eða myndskeið með hljóði. Upptakan getur verið send í samfélag.";
+"NSPhotoLibraryUsageDescription" = "Torpille opnar myndirnar og myndskeiðin sem þú velur fyrir prófílmynd eða til að deila í samfélagi.";

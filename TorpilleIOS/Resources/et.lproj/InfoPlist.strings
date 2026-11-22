@@ -1,0 +1,8 @@
+/* Textes localisés de l’Info.plist */
+"CFBundleDisplayName" = "Torpille";
+"CFBundleName" = "Torpille";
+"NSCameraUsageDescription" = "Torpille kasutab kaamerat, kui teed foto või salvestad video. Meedia saab saata kogukonda, kus selle liikmed seda näevad.";
+"NSContactsUsageDescription" = "Torpille kasutab sinu lubatud kontaktide telefoninumbreid, et leida inimesi, kes on nähtavuse sisse lülitanud. Nimesid ei saadeta ja aadressiraamatut ei salvestata.";
+"NSLocationWhenInUseUsageDescription" = "Torpille kasutab sinu asukohta ainult siis, kui lülitad kaardil sisse „Jaga minu asukohta automaatselt“. Siis näevad seda sinu kogukondade liikmed. Võid jagamise igal ajal lõpetada.";
+"NSMicrophoneUsageDescription" = "Torpille kasutab mikrofoni, kui salvestad häälsõnumi või heliga video. Salvestise saab saata kogukonda.";
+"NSPhotoLibraryUsageDescription" = "Torpille avab sinu valitud fotod ja videod profiilipildi jaoks või kogukonnas jagamiseks.";

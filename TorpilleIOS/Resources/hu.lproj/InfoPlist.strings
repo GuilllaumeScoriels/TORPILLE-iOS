@@ -1,0 +1,8 @@
+/* Textes localisés de l’Info.plist */
+"CFBundleDisplayName" = "Torpille";
+"CFBundleName" = "Torpille";
+"NSCameraUsageDescription" = "A Torpille akkor használja a kamerát, amikor fotót vagy videót készítesz. A médiát elküldheted egy közösségbe, ahol a tagok látják.";
+"NSContactsUsageDescription" = "A Torpille az általad engedélyezett névjegyek telefonszámait használja, hogy megtalálja azokat, akik bekapcsolták a láthatóságukat. A neveket nem küldi el, és a címjegyzéked nem tárolja.";
+"NSLocationWhenInUseUsageDescription" = "A Torpille csak akkor használja a helyzetedet, ha a térképen bekapcsolod a „Helyzetem automatikus megosztása” lehetőséget. Ekkor a közösségeid tagjai látják. Bármikor leállíthatod.";
+"NSMicrophoneUsageDescription" = "A Torpille akkor használja a mikrofont, amikor hangüzenetet vagy hangos videót veszel fel. A felvételt elküldheted egy közösségbe.";
+"NSPhotoLibraryUsageDescription" = "A Torpille a kiválasztott fotókat és videókat nyitja meg a profilképedhez vagy közösségi megosztáshoz.";

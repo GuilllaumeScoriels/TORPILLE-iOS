@@ -266,7 +266,17 @@ final class RegistrationFlowTests: XCTestCase {
         vm.email = "new-user@example.com"
         vm.password = "test-password"
         vm.passwordConfirmation = vm.password
+        vm.confirmsAdult = true
         return vm
+    }
+
+    func testRegistrationRequiresAdultConfirmation() {
+        let repo = ReviewAuthStub()
+        let vm = model(repo)
+        vm.confirmsAdult = false
+        vm.signUp(hasAcceptedRequiredDocuments: true) { XCTFail("Adult confirmation required") }
+        XCTAssertEqual(repo.signUpCalls, 0)
+        XCTAssertNotNil(vm.error)
     }
 
     private func settle(_ vm: AuthViewModel) async throws {
@@ -277,21 +287,45 @@ final class RegistrationFlowTests: XCTestCase {
         XCTFail("Authentication operation remained loading")
     }
 
-    func testRegistrationPreservesPasswordSpacesAndSendsVerificationBeforeSignOut() async throws {
+    func testRegistrationPreservesPasswordSpacesAndKeepsVerificationSession() async throws {
         let repo = ReviewAuthStub()
         repo.isCurrentUserEmailVerified = false
         let vm = model(repo)
         vm.password = "  password with spaces  "
         vm.passwordConfirmation = vm.password
-        vm.signUp(hasAcceptedRequiredDocuments: true) { XCTFail("Unverified users must stay on authentication") }
+        var completed = false
+        vm.signUp(hasAcceptedRequiredDocuments: true) { completed = true }
         vm.signUp(hasAcceptedRequiredDocuments: true) { XCTFail("Duplicate signup") }
         try await settle(vm)
         XCTAssertEqual(repo.receivedPassword, "  password with spaces  ")
         XCTAssertEqual(repo.signUpCalls, 1)
         XCTAssertEqual(repo.verificationCalls, 1)
-        XCTAssertEqual(repo.signOutCalls, 1)
-        XCTAssertNotNil(vm.infoMessage)
+        XCTAssertEqual(repo.signOutCalls, 0)
+        XCTAssertTrue(completed)
         XCTAssertNil(vm.error)
+    }
+
+    func testUpdateKeepsSessionOnNetworkErrorsButNotOnRevokedAccount() {
+        XCTAssertFalse(SessionPersistence.invalidatesSession(URLError(.notConnectedToInternet)))
+        XCTAssertFalse(SessionPersistence.invalidatesSession(NSError(domain: AuthErrorDomain, code: AuthErrorCode.networkError.rawValue)))
+        XCTAssertTrue(SessionPersistence.invalidatesSession(NSError(domain: AuthErrorDomain, code: AuthErrorCode.userTokenExpired.rawValue)))
+        XCTAssertTrue(SessionPersistence.invalidatesSession(NSError(domain: AuthErrorDomain, code: AuthErrorCode.userNotFound.rawValue)))
+        let defaults = UserDefaults(suiteName: "session-persistence-test")!
+        defaults.removePersistentDomain(forName: "session-persistence-test")
+        XCTAssertFalse(SessionPersistence.hadCompleteProfile(uid: "u1", in: defaults))
+        SessionPersistence.rememberCompleteProfile(true, uid: "u1", in: defaults)
+        XCTAssertTrue(SessionPersistence.hadCompleteProfile(uid: "u1", in: defaults))
+        XCTAssertFalse(SessionPersistence.hadCompleteProfile(uid: "u2", in: defaults))
+    }
+
+    func testFailedRegistrationStaysOnSignUpPage() async throws {
+        let repo = ReviewAuthStub()
+        repo.isCurrentUserEmailVerified = false
+        repo.verificationError = URLError(.notConnectedToInternet)
+        let vm = model(repo)
+        vm.signUp(hasAcceptedRequiredDocuments: true) { XCTFail("Email not sent") }
+        try await settle(vm)
+        XCTAssertNotNil(vm.error)
     }
 
     func testRegistrationRejectsConfirmationThatDiffersOnlyInSpaces() {
@@ -322,12 +356,13 @@ final class RegistrationFlowTests: XCTestCase {
         repo.isCurrentUserEmailVerified = false
         repo.signUpError = NSError(domain: AuthErrorDomain, code: AuthErrorCode.emailAlreadyInUse.rawValue)
         let vm = model(repo)
-        vm.signUp(hasAcceptedRequiredDocuments: true) { XCTFail("Must verify email first") }
+        var completed = false
+        vm.signUp(hasAcceptedRequiredDocuments: true) { completed = true }
         try await settle(vm)
         XCTAssertEqual(repo.signInCalls, 1)
         XCTAssertEqual(repo.verificationCalls, 1)
-        XCTAssertEqual(repo.signOutCalls, 1)
-        XCTAssertNotNil(vm.infoMessage)
+        XCTAssertEqual(repo.signOutCalls, 0)
+        XCTAssertTrue(completed)
         XCTAssertNil(vm.error)
     }
 
@@ -343,15 +378,16 @@ final class RegistrationFlowTests: XCTestCase {
         XCTAssertNil(vm.infoMessage)
     }
 
-    func testAlreadyVerifiedRegistrationPromptsSignInAndSignsOut() async throws {
+    func testAlreadyVerifiedRegistrationContinuesWithoutSendingEmail() async throws {
         let repo = ReviewAuthStub(), vm: AuthViewModel
         repo.signUpError = NSError(domain: AuthErrorDomain, code: AuthErrorCode.emailAlreadyInUse.rawValue)
         vm = model(repo)
-        vm.signUp(hasAcceptedRequiredDocuments: true) { XCTFail("Must explicitly sign in") }
+        var completed = false
+        vm.signUp(hasAcceptedRequiredDocuments: true) { completed = true }
         try await settle(vm)
         XCTAssertEqual(repo.verificationCalls, 0)
-        XCTAssertEqual(repo.signOutCalls, 1)
-        XCTAssertNotNil(vm.infoMessage)
+        XCTAssertEqual(repo.signOutCalls, 0)
+        XCTAssertTrue(completed)
         XCTAssertNil(vm.error)
     }
 
@@ -365,21 +401,37 @@ final class RegistrationFlowTests: XCTestCase {
         XCTAssertEqual(repo.signOutCalls, 1)
         XCTAssertNotNil(vm.error)
         repo.verificationError = nil
-        vm.signUp(hasAcceptedRequiredDocuments: true) { }
+        var completed = false
+        vm.signUp(hasAcceptedRequiredDocuments: true) { completed = true }
         try await settle(vm)
         XCTAssertNil(vm.error)
-        XCTAssertNotNil(vm.infoMessage)
+        XCTAssertTrue(completed)
     }
 
-    func testUnverifiedSignInStaysOnFormAndSignsOutEvenWhenEmailFails() async throws {
+    func testUnverifiedSignInKeepsSessionAndVerificationRefreshWaitsForConfirmation() async throws {
         let repo = ReviewAuthStub()
         repo.isCurrentUserEmailVerified = false
-        repo.verificationError = URLError(.notConnectedToInternet)
         let vm = model(repo)
-        vm.signIn(hasAcceptedRequiredDocuments: true) { XCTFail("Unverified email must not enter app") }
+        var signedIn = false
+        vm.signIn(hasAcceptedRequiredDocuments: true) { signedIn = true }
         try await settle(vm)
-        XCTAssertEqual(repo.signOutCalls, 1)
-        XCTAssertNotNil(vm.error)
+        XCTAssertTrue(signedIn)
+        XCTAssertEqual(repo.signOutCalls, 0)
+        XCTAssertEqual(repo.verificationCalls, 0)
+
+        vm.checkEmailVerification(refreshToken: { XCTFail("Email still unverified") }) {
+            XCTFail("Email still unverified")
+        }
+        try await settle(vm)
+        XCTAssertNotNil(vm.infoMessage)
+
+        repo.isCurrentUserEmailVerified = true
+        var refreshed = false
+        var verified = false
+        vm.checkEmailVerification(refreshToken: { refreshed = true }) { verified = refreshed }
+        try await settle(vm)
+        XCTAssertTrue(verified)
+        XCTAssertNil(vm.error)
     }
 
     func testResetTimeoutAllowsRetryAndIgnoresLateSuccess() async throws {
@@ -400,5 +452,166 @@ final class RegistrationFlowTests: XCTestCase {
         try await settle(vm)
         XCTAssertNil(vm.error)
         XCTAssertNotNil(vm.infoMessage)
+    }
+}
+
+@MainActor
+final class TorpilleResponseDraftTests: XCTestCase {
+    private func video() throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        try Data("recorded-response".utf8).write(to: url)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return url
+    }
+
+    func testRecordingOffersRecipientSelectionAndKeepsOriginalTorpilleIdentity() throws {
+        let draft = TorpilleResponseDraft()
+        let url = try video()
+        XCTAssertTrue(draft.record(url, pendingTorpilleId: "received-torpille"))
+        XCTAssertEqual(draft.fileURL, url)
+        XCTAssertEqual(draft.pendingTorpilleId, "received-torpille")
+    }
+
+    func testSuccessfulSendDeletesVideoOnlyAfterServerConfirmation() async throws {
+        let draft = TorpilleResponseDraft()
+        let url = try video()
+        draft.record(url, pendingTorpilleId: "received-torpille")
+        let result = await draft.send { sentURL, pendingId in
+            XCTAssertEqual(sentURL, url)
+            XCTAssertEqual(pendingId, "received-torpille")
+            XCTAssertTrue(draft.isSending)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: sentURL.path))
+            return true
+        }
+        XCTAssertTrue(result)
+        XCTAssertFalse(draft.isSending)
+        XCTAssertNil(draft.fileURL)
+        XCTAssertNil(draft.pendingTorpilleId)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    func testFailedSendRetainsRecordingAndCanBeRetried() async throws {
+        let draft = TorpilleResponseDraft()
+        let url = try video()
+        draft.record(url, pendingTorpilleId: "received-torpille")
+        let failed = await draft.send { _, _ in false }
+        XCTAssertFalse(failed)
+        XCTAssertEqual(draft.fileURL, url)
+        XCTAssertEqual(draft.pendingTorpilleId, "received-torpille")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertFalse(draft.isSending)
+        let retried = await draft.send { _, _ in true }
+        XCTAssertTrue(retried)
+        XCTAssertNil(draft.fileURL)
+    }
+
+    func testRepeatedSelectionCannotSendTheSameResponseTwice() async throws {
+        let draft = TorpilleResponseDraft()
+        draft.record(try video(), pendingTorpilleId: "received-torpille")
+        var calls = 0
+        let sent = await draft.send { _, _ in
+            calls += 1
+            let duplicate = await draft.send { _, _ in
+                calls += 1
+                return true
+            }
+            XCTAssertFalse(duplicate)
+            return true
+        }
+        XCTAssertTrue(sent)
+        XCTAssertEqual(calls, 1)
+        let duplicateAfterSuccess = await draft.send { _, _ in
+            XCTFail("A confirmed response must not be resent")
+            return true
+        }
+        XCTAssertFalse(duplicateAfterSuccess)
+    }
+
+    func testCancelledOrMissingRecordingCannotTriggerSend() async {
+        let draft = TorpilleResponseDraft()
+        XCTAssertFalse(draft.record(URL(fileURLWithPath: "/missing-response.mov"), pendingTorpilleId: "received-torpille"))
+        let sent = await draft.send { _, _ in
+            XCTFail("No camera result must mean no upload")
+            return true
+        }
+        XCTAssertFalse(sent)
+    }
+}
+
+final class NotificationNavigationTests: XCTestCase {
+    func testLegacyMessagePushOpensDiscussionInsteadOfNotificationCenter() {
+        let target = NotificationNavigation(userInfo: ["destination": "notificationCenter", "communityId": "c1", "messageId": "m1"])
+        XCTAssertEqual(target.destination, "communityDiscussion")
+        XCTAssertEqual(target.communityId, "c1")
+        XCTAssertEqual(target.messageId, "m1")
+    }
+
+    func testTorpillePushResolvesLegacyDiscussionDocumentWithDifferentId() {
+        let target = NotificationNavigation(userInfo: ["destination": "communityDiscussion", "communityId": "c1", "torpilleId": "t1"])
+        var message = Message(documentId: "legacy-message")
+        message.torpilleId = "t1"
+        XCTAssertEqual(target.messageIdentifier(in: [message]), "legacy-message")
+        XCTAssertEqual(target.destination, "communityDiscussion")
+    }
+
+    func testMessageFocusFindsExactEntryAmongMoreThanOneHundredMessages() {
+        let target = NotificationNavigation(userInfo: ["communityId": "c1", "messageId": "m2"])
+        let messages = (0..<150).map { Message(documentId: "m\($0)") }
+        XCTAssertEqual(target.messageIdentifier(in: messages), "m2")
+        XCTAssertNil(target.messageIdentifier(in: Array(messages.suffix(100))))
+    }
+
+    func testMissingTargetHasNoAccidentalFocus() {
+        let target = NotificationNavigation(userInfo: ["communityId": "c1", "messageId": "deleted"])
+        XCTAssertNil(target.messageIdentifier(in: [Message(documentId: "other")]))
+        XCTAssertTrue(target.hasContentTarget)
+    }
+
+    func testOldPersistedMessageNotificationRecoversContentId() throws {
+        let json = #"{"id":"message_old-id","communityId":"c1","communityName":"Test","title":"Test","body":"Hello","createdAt":0,"isRead":false,"deepLink":"notificationCenter"}"#
+        let item = try JSONDecoder().decode(AppNotificationItem.self, from: Data(json.utf8))
+        let target = NotificationNavigation(userInfo: item.navigationPayload)
+        XCTAssertEqual(target.destination, "communityDiscussion")
+        XCTAssertEqual(target.messageId, "old-id")
+    }
+
+    func testOldPersistedTorpilleNotificationRecoversTorpilleId() {
+        let item = AppNotificationItem(id: "torpille_t1", communityId: "c1", communityName: "Test", title: "Test", body: "Hello")
+        let target = NotificationNavigation(userInfo: item.navigationPayload)
+        XCTAssertEqual(target.torpilleId, "t1")
+        XCTAssertEqual(target.destination, "communityDiscussion")
+    }
+
+    func testCommunityWithoutContentOpensDiscussionButFriendRequestKeepsNotificationCenter() {
+        let community = NotificationNavigation(userInfo: ["destination": "communityDiscussion", "communityId": "c1"])
+        XCTAssertEqual(community.destination, "communityDiscussion")
+        XCTAssertFalse(community.hasContentTarget)
+        XCTAssertEqual(NotificationNavigation(userInfo: ["destination": "notificationCenter", "type": "friendRequest"]).destination, "notificationCenter")
+    }
+
+    func testMalformedCommunityIdCannotBecomeFirestorePath() {
+        let target = NotificationNavigation(userInfo: ["destination": "communityDiscussion", "communityId": "c1/messages/m1", "messageId": "m1"])
+        XCTAssertNil(target.communityId)
+        XCTAssertEqual(target.destination, "notificationCenter")
+    }
+
+    func testWhitespaceIsTrimmedAndMalformedContentIdIsIgnored() {
+        let target = NotificationNavigation(userInfo: ["destination": "communityDiscussion", "communityId": " c1 ", "messageId": " ", "torpilleId": "nested/path"])
+        XCTAssertEqual(target.communityId, "c1")
+        XCTAssertFalse(target.hasContentTarget)
+    }
+
+    func testRepeatedTapCreatesNewRequestEvenForSameMessage() {
+        let payload: [AnyHashable: Any] = ["communityId": "c1", "messageId": "m1"]
+        XCTAssertNotEqual(NotificationNavigation(userInfo: payload).id, NotificationNavigation(userInfo: payload).id)
+    }
+
+    func testNavigationWaitsForBootstrapAuthenticationAndProfile() {
+        XCTAssertFalse(AppRoute.splash.acceptsNotificationNavigation)
+        XCTAssertFalse(AppRoute.auth.acceptsNotificationNavigation)
+        XCTAssertFalse(AppRoute.profile.acceptsNotificationNavigation)
+        XCTAssertTrue(AppRoute.home.acceptsNotificationNavigation)
+        XCTAssertTrue(AppRoute.notificationCenter.acceptsNotificationNavigation)
+        XCTAssertTrue(AppRoute.community("already-open").acceptsNotificationNavigation)
     }
 }

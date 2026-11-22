@@ -194,6 +194,21 @@ protocol AuthSessionManaging {
 
 final class AuthRepository: AuthSessionManaging {
     private let auth = Auth.auth()
+    private let functions = Functions.functions(region: "europe-west1")
+
+    /// Les e-mails Torpille (avec bouton) passent par nos fonctions serveur. Si
+    /// elles sont indisponibles, on retombe sur l’e-mail standard de Firebase.
+    private func callAuthEmailFunction(_ name: String, _ data: [String: Any]) async -> Bool {
+        var payload = data
+        if let languageCode = auth.languageCode { payload["languageCode"] = languageCode }
+        do {
+            _ = try await functions.httpsCallable(name).call(payload)
+            return true
+        } catch {
+            debugLog("AuthRepository.\(name) failed, fallback Firebase", error)
+            return false
+        }
+    }
 
     var currentUID: String { auth.currentUser?.uid ?? "" }
     var currentEmail: String { auth.currentUser?.email ?? "" }
@@ -207,7 +222,6 @@ final class AuthRepository: AuthSessionManaging {
 
     func signUp(email: String, password: String) async throws {
         print("📍 AuthRepository.signUp")
-        print("📧 email =", email)
         do {
             let result = try await auth.createUser(withEmail: email, password: password)
             print("✅ signUp ok uid =", result.user.uid)
@@ -221,6 +235,7 @@ final class AuthRepository: AuthSessionManaging {
         guard let user = auth.currentUser else {
             throw TorpilleError.notAuthenticated
         }
+        if await callAuthEmailFunction("sendMyVerificationEmail", [:]) { return }
         try await user.sendEmailVerification()
     }
 
@@ -240,7 +255,6 @@ final class AuthRepository: AuthSessionManaging {
 
     func signIn(email: String, password: String) async throws {
         print("📍 AuthRepository.signIn")
-        print("📧 email =", email)
         do {
             let result = try await auth.signIn(withEmail: email, password: password)
             print("✅ signIn ok uid =", result.user.uid)
@@ -251,6 +265,7 @@ final class AuthRepository: AuthSessionManaging {
     }
 
     func sendPasswordReset(email: String) async throws {
+        if await callAuthEmailFunction("sendPasswordResetEmail", ["email": email]) { return }
         try await auth.sendPasswordReset(withEmail: email)
     }
 
@@ -280,6 +295,7 @@ final class AuthRepository: AuthSessionManaging {
 }
 
 final class UserRepository {
+    static let defaultProfileIcon = "🎯"
     private let auth = Auth.auth()
     private let db = Firestore.firestore()
     private let functions = Functions.functions(region: "europe-west1")
@@ -440,15 +456,32 @@ final class UserRepository {
     }
 
     func observeGlobalLeaderboard(limit: Int = 0, handler: @escaping ([UserProfile]) -> Void) -> ListenerRegistration {
-        users.addSnapshotListener { [weak self] snapshot, _ in
-            guard let self else {
-                handler([])
+        users.addSnapshotListener { [weak self] snapshot, error in
+            guard let self else { return }
+            // En cas d'erreur (réseau, droits), on garde le dernier classement affiché
+            // au lieu de le vider.
+            guard let snapshot, error == nil else {
+                if let error { print("Classement indisponible :", error.localizedDescription) }
                 return
             }
 
-            let sortedValues = (snapshot?.documents.map { document in
+            let sortedValues = Self.leaderboardOrder(snapshot.documents.map { document in
                 self.decodeUserProfile(from: document, fallbackUID: document.documentID)
-            } ?? [])
+            })
+
+            if limit > 0 {
+                handler(Array(sortedValues.prefix(limit)))
+            } else {
+                handler(sortedValues)
+            }
+        }
+    }
+
+    /// Ordre du classement : profils avec pseudo uniquement, XP décroissant,
+    /// puis pseudo, puis identifiant pour un ordre stable.
+    static func leaderboardOrder(_ profiles: [UserProfile]) -> [UserProfile] {
+        profiles
+            .filter { !$0.pseudo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .sorted { lhs, rhs in
                 if lhs.effectiveTotalXP != rhs.effectiveTotalXP {
                     return lhs.effectiveTotalXP > rhs.effectiveTotalXP
@@ -462,13 +495,6 @@ final class UserRepository {
                 }
                 return lhs.uid.localizedCaseInsensitiveCompare(rhs.uid) == .orderedAscending
             }
-
-            if limit > 0 {
-                handler(Array(sortedValues.prefix(limit)))
-            } else {
-                handler(sortedValues)
-            }
-        }
     }
 
     func upsertProfile(firstName: String, lastName: String, pseudo: String, birthDate: Date?, sex: ProfileSex?, city: String, bio: String, photoURL: String?, profileIcon: String?, acceptsTerms: Bool) async throws {
@@ -486,8 +512,9 @@ final class UserRepository {
         let cleanLastName = lastName.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanCity = city.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanBio = bio.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (2...50).contains(cleanFirstName.count), (2...50).contains(cleanLastName.count) else {
-            throw TorpilleError.missingData("Renseigne un prénom et un nom valides pour compléter ton profil.")
+        // Prénom et nom sont facultatifs ; s’ils sont renseignés, ils restent bornés.
+        guard cleanFirstName.count <= 50, cleanLastName.count <= 50 else {
+            throw TorpilleError.missingData("Le prénom et le nom sont limités à 50 caractères.")
         }
         guard cleanCity.count <= 100, cleanBio.count <= 300 else {
             throw TorpilleError.missingData("La ville est limitée à 100 caractères et la présentation à 300 caractères.")
@@ -532,9 +559,9 @@ final class UserRepository {
         let hasAvatar = resolvedPhotoURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
             || resolvedProfileIcon?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
 
-        guard hasAvatar else {
-            throw TorpilleError.missingData("Ajoute une photo ou une icône de profil pour éviter les profils anonymes.")
-        }
+        // Sans photo ni icône choisie, on attribue l’icône par défaut : la création
+        // du compte ne demande que le pseudo.
+        let finalProfileIcon: String? = hasAvatar ? resolvedProfileIcon : Self.defaultProfileIcon
 
         var payload: [String: Any] = [
             "uid": uid,
@@ -582,8 +609,8 @@ final class UserRepository {
             payload["photoUrl"] = FieldValue.delete()
         }
 
-        if let resolvedProfileIcon, !resolvedProfileIcon.isEmpty {
-            payload["profileIcon"] = resolvedProfileIcon
+        if let finalProfileIcon, !finalProfileIcon.isEmpty {
+            payload["profileIcon"] = finalProfileIcon
         } else {
             payload["profileIcon"] = FieldValue.delete()
         }
@@ -657,15 +684,47 @@ final class UserRepository {
         }
     }
 
+    /// Changement de pseudo d'un profil existant : passe par la fonction serveur
+    /// `changeMyPseudo`, qui vérifie la disponibilité, réserve le nouveau pseudo
+    /// et libère l'ancien en une seule transaction. Les règles Firestore refusaient
+    /// la libération côté app quand l'ancienne réservation manquait (anciens comptes).
+    private func changePseudoIfNeeded(_ pseudo: String) async throws {
+        guard let uid = auth.currentUser?.uid else {
+            throw TorpilleError.notAuthenticated
+        }
+        let clean = pseudo.trimmingCharacters(in: .whitespacesAndNewlines)
+        let snapshot = try await users.document(uid).getDocument()
+        // Première création du profil : upsertProfile réserve le pseudo.
+        guard snapshot.exists, let data = snapshot.data() else { return }
+        let currentKey = (data["pseudoKey"] as? String) ?? ""
+        let currentPseudo = (data["pseudo"] as? String) ?? ""
+        guard !(currentKey.isEmpty && currentPseudo.isEmpty) else { return }
+        let effectiveCurrentKey = currentKey.isEmpty ? currentPseudo.normalizedPseudoKey : currentKey
+        guard effectiveCurrentKey != clean.normalizedPseudoKey || currentKey.isEmpty else { return }
+
+        try BasicContentFilter.validate(clean)
+        do {
+            _ = try await functions.httpsCallable("changeMyPseudo").call(["pseudo": clean])
+        } catch {
+            let nsError = error as NSError
+            if nsError.domain == "com.firebase.functions" || nsError.domain == "FIRFunctionsErrorDomain" {
+                if nsError.code == 6 { throw TorpilleError.pseudoAlreadyUsed }
+                if nsError.code == 3 { throw TorpilleError.invalidPseudo }
+            }
+            debugLog("UserRepository.changePseudoIfNeeded failed", error)
+            throw error
+        }
+    }
+
     func updateProfile(firstName: String, lastName: String, pseudo: String, birthDate: Date?, sex: ProfileSex?, city: String, bio: String, imageData: Data?, profileIcon: String?, acceptsTerms: Bool = false) async throws {
         print("📍 UserRepository.updateProfile")
         print("👤 auth uid =", auth.currentUser?.uid ?? "nil")
-        print("👤 auth email =", auth.currentUser?.email ?? "nil")
         print("👤 pseudo =", pseudo)
         print("👤 has imageData =", imageData != nil)
         print("👤 profileIcon =", profileIcon ?? "nil")
 
         try await ensurePseudoIsAvailable(pseudo)
+        try await changePseudoIfNeeded(pseudo)
 
         let uid = auth.currentUser?.uid
         let previousPhotoURL: String?
@@ -1505,7 +1564,7 @@ final class CommunityRepository {
             eliminationMode: boolValue(from: data["eliminationMode"]),
             responseTimeSeconds: int64Value(from: data["responseTimeSeconds"]),
             createdAt: timestampValue(from: data["createdAt"])
-        )
+        ).localizedForDisplay()
     }
 
     private func decodeMember(from snapshot: DocumentSnapshot) -> Member? {
@@ -1539,8 +1598,8 @@ final class CommunityRepository {
         )
     }
 
-    private func decodeMessage(from snapshot: QueryDocumentSnapshot) -> Message? {
-        let data = snapshot.data()
+    private func decodeMessage(from snapshot: DocumentSnapshot) -> Message? {
+        let data = snapshot.data() ?? [:]
         guard let type = data["type"] as? String,
               let senderUid = data["senderUid"] as? String else {
             return nil
@@ -1575,7 +1634,8 @@ final class CommunityRepository {
             savedByPseudo: stringValue(from: data["savedByPseudo"]),
             moderationStatus: stringValue(from: data["moderationStatus"]),
             reportCount: int64Value(from: data["reportCount"]),
-            reactions: (data["reactions"] as? [String: Any])?.compactMapValues { $0 as? String }
+            reactions: (data["reactions"] as? [String: Any])?.compactMapValues { $0 as? String },
+            replyToMessageId: stringValue(from: data["replyToMessageId"])
         )
     }
 
@@ -1662,14 +1722,18 @@ final class CommunityRepository {
         }
 
         let totalXP = communityXP.values.reduce(Int64(0), +)
-        try await users.document(uid).setData([
+        let payload: [String: Any] = [
             "uid": uid,
             "communityIds": validCommunityIds,
             "communityXP": communityXP,
             "xptotal": totalXP,
             "xpTotal": totalXP,
             "updatedAt": Timestamp(date: Date())
-        ], merge: true)
+        ]
+        // mergeFields remplace entièrement la carte communityXP : avec
+        // merge: true, les XP des communautés quittées restaient dans le profil
+        // et gonflaient l'XP total affiché dans le classement.
+        try await users.document(uid).setData(payload, mergeFields: Array(payload.keys))
     }
 
     private func recalculateXPForCurrentUser() async throws {
@@ -1742,7 +1806,7 @@ final class CommunityRepository {
         guard snapshot.exists else {
             throw TorpilleError.missingData("Communauté introuvable")
         }
-        return try snapshot.data(as: Community.self)
+        return try snapshot.data(as: Community.self).localizedForDisplay()
     }
 
 
@@ -1932,7 +1996,7 @@ final class CommunityRepository {
                 handler(nil)
                 return
             }
-            handler(try? snapshot.data(as: Community.self))
+            handler((try? snapshot.data(as: Community.self))?.localizedForDisplay())
         }
     }
 
@@ -2400,22 +2464,42 @@ final class CommunityRepository {
         return decodeMember(from: snapshot)
     }
 
-    func observeMessages(_ communityId: String, handler: @escaping ([Message]) -> Void) -> ListenerRegistration {
+    /// Resolve the real discussion entry, including legacy torpilles whose message ID differs.
+    func notificationMessage(communityId: String, target: NotificationNavigation) async throws -> Message? {
+        let collection = communities.document(communityId).collection("messages")
+        var message: Message?
+        if let id = target.messageId ?? target.torpilleId {
+            message = decodeMessage(from: try await collection.document(id).getDocument())
+        }
+        if message == nil, let torpilleId = target.torpilleId {
+            let snapshot = try await collection.whereField("torpilleId", isEqualTo: torpilleId).limit(to: 1).getDocuments()
+            message = snapshot.documents.first.flatMap { decodeMessage(from: $0) }
+        }
+        guard let message, isMessageVisibleInDiscussion(message) else { return nil }
+        return await filterMessages([message], communityId: communityId).first
+    }
+
+    func observeMessages(_ communityId: String, startingAt: Timestamp? = nil, handler: @escaping ([Message]) -> Void) -> ListenerRegistration {
         var currentMessages: [Message] = []
         var currentExcludedUserIds: Set<String> = []
+        var hasLoadedMessages = false
+        var hasLoadedExcludedUsers = false
 
         func publish(_ messages: [Message], excludedUserIds: Set<String>) {
+            guard hasLoadedMessages, hasLoadedExcludedUsers else { return }
             let visible = messages.filter { self.isMessageVisibleInDiscussion($0) }
             handler(self.filterMessages(visible, excluded: excludedUserIds))
         }
 
-        let messagesRegistration = communities.document(communityId)
-            .collection("messages")
+        let ordered = communities.document(communityId).collection("messages")
             .order(by: "createdAt", descending: false)
-            .limit(toLast: 100)
-            .addSnapshotListener { snapshot, _ in
+        // A notification may point beyond the latest 100 entries. Include that
+        // entry and every newer message so the user can read the surrounding thread.
+        let query: Query = startingAt.map { ordered.start(at: [$0]) } ?? ordered.limit(toLast: 100)
+        let messagesRegistration = query.addSnapshotListener { snapshot, _ in
                 let values = snapshot?.documents.compactMap { self.decodeMessage(from: $0) } ?? []
                 currentMessages = values
+                hasLoadedMessages = true
                 let expired = values.filter { self.isExpiredUnsavedMessage($0) }
                 if !expired.isEmpty {
                     Task { try? await self.deleteExpiredMessages(communityId: communityId, messages: expired) }
@@ -2425,6 +2509,7 @@ final class CommunityRepository {
 
         let excludedRegistration = observeExcludedUserIds(communityId: communityId) { excludedUserIds in
             currentExcludedUserIds = excludedUserIds
+            hasLoadedExcludedUsers = true
             publish(currentMessages, excludedUserIds: excludedUserIds)
         }
 
@@ -2528,7 +2613,16 @@ final class CommunityRepository {
         try await messageRef.updateData([field: value])
     }
 
-    func sendText(communityId: String, senderPseudo: String, text: String) async throws {
+    /// Supprime un contenu envoyé par l’utilisateur. Le serveur le remplace par une
+    /// mention « contenu supprimé » visible dans le fil et efface le média stocké.
+    func deleteMyMessage(communityId: String, messageId: String) async throws {
+        _ = try await functions.httpsCallable("deleteMyMessage").call([
+            "communityId": communityId,
+            "messageId": messageId
+        ])
+    }
+
+    func sendText(communityId: String, senderPseudo: String, text: String, replyToMessageId: String? = nil) async throws {
         guard let uid = auth.currentUser?.uid else { throw TorpilleError.notAuthenticated }
         try BasicContentFilter.validate(text)
         print("📍 CommunityRepository.sendText")
@@ -2536,7 +2630,7 @@ final class CommunityRepository {
         print("💬 uid =", uid)
         print("💬 senderPseudo =", senderPseudo)
         print("💬 text =", text)
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "type": "text",
             "senderUid": uid,
             "senderPseudo": senderPseudo,
@@ -2545,6 +2639,9 @@ final class CommunityRepository {
             "reportCount": 0,
             "createdAt": Timestamp(date: Date())
         ]
+        if let replyToMessageId {
+            payload["replyToMessageId"] = replyToMessageId
+        }
         do {
             _ = try await communities.document(communityId).collection("messages").addDocument(data: payload)
             print("✅ sendText addDocument ok")
@@ -2554,13 +2651,13 @@ final class CommunityRepository {
         }
     }
 
-    func sendImageMessage(communityId: String, senderPseudo: String, localFileURL: URL) async throws {
+    func sendImageMessage(communityId: String, senderPseudo: String, localFileURL: URL, replyToMessageId: String? = nil) async throws {
         guard let uid = auth.currentUser?.uid else { throw TorpilleError.notAuthenticated }
         let fileExtension = localFileURL.pathExtension.isEmpty ? "jpg" : localFileURL.pathExtension.lowercased()
         let filename = "\(Int(Date().timeIntervalSince1970 * 1000))_\(uid).\(fileExtension)"
         let uploaded = try await videoTransfer.uploadCommunityImage(communityId: communityId, localFileURL: localFileURL, filename: filename)
 
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "type": "image",
             "senderUid": uid,
             "senderPseudo": senderPseudo,
@@ -2571,17 +2668,18 @@ final class CommunityRepository {
             "reportCount": 0,
             "createdAt": Timestamp(date: Date())
         ]
+        if let replyToMessageId { payload["replyToMessageId"] = replyToMessageId }
 
         _ = try await communities.document(communityId).collection("messages").addDocument(data: payload)
     }
 
-    func sendCapturedVideoMessage(communityId: String, senderPseudo: String, localFileURL: URL) async throws {
+    func sendCapturedVideoMessage(communityId: String, senderPseudo: String, localFileURL: URL, replyToMessageId: String? = nil) async throws {
         guard let uid = auth.currentUser?.uid else { throw TorpilleError.notAuthenticated }
         let fileExtension = localFileURL.pathExtension.isEmpty ? "mov" : localFileURL.pathExtension.lowercased()
         let filename = "\(Int(Date().timeIntervalSince1970 * 1000))_\(uid).\(fileExtension)"
         let uploaded = try await videoTransfer.uploadCommunityVideo(communityId: communityId, localFileURL: localFileURL, filename: filename)
 
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "type": "video",
             "senderUid": uid,
             "senderPseudo": senderPseudo,
@@ -2592,6 +2690,7 @@ final class CommunityRepository {
             "reportCount": 0,
             "createdAt": Timestamp(date: Date())
         ]
+        if let replyToMessageId { payload["replyToMessageId"] = replyToMessageId }
 
         _ = try await communities.document(communityId).collection("messages").addDocument(data: payload)
     }
@@ -2622,11 +2721,20 @@ final class CommunityRepository {
         return CompositeListenerRegistration([torpillesRegistration] + [excludedRegistration].compactMap { $0 })
     }
 
-    func markTorpillesSeen(communityId: String, upTo timestamp: Timestamp? = nil) async throws {
+    func markTorpillesSeen(communityId: String, upTo timestamp: Timestamp) async throws {
         guard let uid = auth.currentUser?.uid else { throw TorpilleError.notAuthenticated }
-        try await communities.document(communityId).collection("members").document(uid).setData([
-            "lastSeenTorpilleAt": timestamp ?? Timestamp(date: Date())
-        ], merge: true)
+        let member = communities.document(communityId).collection("members").document(uid)
+        _ = try await db.runTransaction { transaction, errorPointer in
+            do {
+                let snapshot = try transaction.getDocument(member)
+                let lastSeen = snapshot.data()?["lastSeenTorpilleAt"] as? Timestamp
+                guard snapshot.exists, timestamp.dateValue() > (lastSeen?.dateValue() ?? .distantPast) else { return nil }
+                transaction.updateData(["lastSeenTorpilleAt": timestamp], forDocument: member)
+            } catch {
+                errorPointer?.pointee = error as NSError
+            }
+            return nil
+        }
     }
 
     func markMessagesSeen(communityId: String, upTo timestamp: Timestamp) async throws {
@@ -2636,17 +2744,15 @@ final class CommunityRepository {
         ], merge: true)
     }
 
-    func sendAudioMessage(communityId: String, senderPseudo: String, localFileURL: URL, durationSeconds: Double) async throws {
+    func sendAudioMessage(communityId: String, senderPseudo: String, localFileURL: URL, durationSeconds: Double, replyToMessageId: String? = nil) async throws {
         guard let uid = auth.currentUser?.uid else { throw TorpilleError.notAuthenticated }
 
         print("📍 CommunityRepository.sendAudioMessage")
         print("🔐 auth.currentUser =", auth.currentUser?.uid ?? "nil")
-        print("🔐 auth email =", auth.currentUser?.email ?? "nil")
 
         do {
-            let token = try await auth.currentUser?.getIDTokenResult(forcingRefresh: false)
+            _ = try await auth.currentUser?.getIDTokenResult(forcingRefresh: false)
             print("✅ ID token refresh ok")
-            print("🔐 token =", token?.token.prefix(20) ?? "nil")
         } catch {
             debugLog("CommunityRepository.sendAudioMessage getIDTokenResult failed", error)
             throw error
@@ -2681,7 +2787,7 @@ final class CommunityRepository {
             throw error
         }
 
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "type": "audio",
             "senderUid": uid,
             "senderPseudo": senderPseudo,
@@ -2693,6 +2799,7 @@ final class CommunityRepository {
             "reportCount": 0,
             "createdAt": Timestamp(date: Date())
         ]
+        if let replyToMessageId { payload["replyToMessageId"] = replyToMessageId }
         do {
             _ = try await communities.document(communityId).collection("messages").addDocument(data: payload)
             print("✅ sendText addDocument ok")
@@ -2937,14 +3044,12 @@ final class CommunityRepository {
         guard let uid = auth.currentUser?.uid else { throw TorpilleError.notAuthenticated }
 
         print("🔐 currentUser.uid =", uid)
-        print("🔐 currentUser.email =", auth.currentUser?.email ?? "nil")
 
         do {
             if let token = try await auth.currentUser?.getIDTokenResult(forcingRefresh: false) {
                 print("✅ ID token refresh ok")
                 print("🔐 token authTime =", token.authDate)
                 print("🔐 token expiration =", token.expirationDate)
-                print("🔐 token claims =", token.claims)
             } else {
                 print("🔥 getIDTokenResult returned nil")
             }
@@ -3037,8 +3142,9 @@ final class CommunityRepository {
                 if snapshot.data()?["isGhostMode"] as? Bool == true {
                     return false
                 }
+                // Uniquement les champs de position : correspond exactement à la
+                // règle Firestore « position seule ».
                 transaction.setData([
-                    "uid": uid,
                     "lastLatitude": latitude,
                     "lastLongitude": longitude,
                     "lastLocationUpdatedAt": now,
@@ -3071,11 +3177,6 @@ final class CommunityRepository {
             }
         }
         return true
-    }
-
-    func isGhostModeEnabled() async throws -> Bool {
-        guard let uid = auth.currentUser?.uid else { throw TorpilleError.notAuthenticated }
-        return try await users.document(uid).getDocument().data()?["isGhostMode"] as? Bool ?? false
     }
 
     func setGhostMode(_ enabled: Bool, in communityIds: [String]) async throws {

@@ -12,6 +12,7 @@
 import SwiftUI
 import AVFoundation
 import AVKit
+import Photos
 import UIKit
 import UniformTypeIdentifiers
 
@@ -291,23 +292,6 @@ struct CommunityInfoScreen: View {
                 }
             }
 
-            Section {
-                Text(vm.community?.eliminationMode == true ? "Mode éliminatoire activé" : "Mode éliminatoire désactivé").font(.caption)
-                Button("Quitter la communauté", role: .destructive) { showsLeaveConfirmation = true }.disabled(isLeaving)
-                if let leaveError { Text(leaveError).foregroundStyle(.red) }
-            }
-            .alert("Quitter la communauté ?", isPresented: $showsLeaveConfirmation) {
-                Button("Annuler", role: .cancel) {}
-                Button("Quitter", role: .destructive) {
-                    isLeaving = true
-                    Task {
-                        defer { isLeaving = false }
-                        do { try await env.communityRepository.leaveCommunity(communityId: communityId); onLeft() }
-                        catch { leaveError = userErrorMessage(error) }
-                    }
-                }
-            } message: { Text("Si tu es administrateur, l’administration sera transférée à un autre membre.") }
-
             RankingScheduleSummary(schedule: vm.community?.rankingSchedule ?? RankingSchedule())
             if vm.canModerateMembers {
                 Section(languageService.phrase("Paramètres")) {
@@ -323,22 +307,7 @@ struct CommunityInfoScreen: View {
                     }
                     .buttonStyle(.plain)
                 }
-
-                Section(languageService.phrase("Zone dangereuse")) {
-                    Button(role: .destructive) {
-                        showsDeleteCommunityConfirmation = true
-                    } label: {
-                        Label(
-                            vm.isDeletingCommunity
-                                ? languageService.phrase("Suppression en cours…")
-                                : languageService.phrase("Supprimer la communauté"),
-                            systemImage: "trash.fill"
-                        )
-                    }
-                    .disabled(vm.isDeletingCommunity)
-                }
             }
-
 
             if vm.canModerateMembers, !vm.pendingJoinRequests.isEmpty {
                 Section(languageService.phrase("Demandes pour rejoindre")) {
@@ -479,6 +448,41 @@ struct CommunityInfoScreen: View {
             if let error = vm.error {
                 Section { Text(languageService.localizedRuntimeMessage(error)).foregroundStyle(.red) }
             }
+
+            Section(languageService.phrase("Zone dangereuse")) {
+                Button(role: .destructive) {
+                    showsLeaveConfirmation = true
+                } label: {
+                    Label(languageService.phrase("Quitter la communauté"), systemImage: "rectangle.portrait.and.arrow.right")
+                }
+                .disabled(isLeaving || vm.isDeletingCommunity)
+                if let leaveError { Text(leaveError).foregroundStyle(.red) }
+
+                if vm.canModerateMembers {
+                    Button(role: .destructive) {
+                        showsDeleteCommunityConfirmation = true
+                    } label: {
+                        Label(
+                            vm.isDeletingCommunity
+                                ? languageService.phrase("Suppression en cours…")
+                                : languageService.phrase("Supprimer la communauté"),
+                            systemImage: "trash.fill"
+                        )
+                    }
+                    .disabled(isLeaving || vm.isDeletingCommunity)
+                }
+            }
+            .alert("Quitter la communauté ?", isPresented: $showsLeaveConfirmation) {
+                Button("Annuler", role: .cancel) {}
+                Button("Quitter", role: .destructive) {
+                    isLeaving = true
+                    Task {
+                        defer { isLeaving = false }
+                        do { try await env.communityRepository.leaveCommunity(communityId: communityId); onLeft() }
+                        catch { leaveError = userErrorMessage(error) }
+                    }
+                }
+            } message: { Text("Si tu es administrateur, l’administration sera transférée à un autre membre.") }
         }
         .navigationTitle(languageService.phrase("Infos communauté"))
         .iosBackSwipe {
@@ -639,7 +643,11 @@ struct SavedCommunityMessagesScreen: View {
                                 Label("Partager", systemImage: "square.and.arrow.up")
                             }
                             Button { Task { await export(message, save: true) } } label: {
-                                Label("Enregistrer sur l’appareil", systemImage: "arrow.down.doc")
+                                if message.type == "image" || message.type == "video" {
+                                    Label(languageService.phrase("Enregistrer dans Photos"), systemImage: "photo.on.rectangle")
+                                } else {
+                                    Label("Enregistrer sur l’appareil", systemImage: "arrow.down.doc")
+                                }
                             }
                         }.buttonStyle(.borderless).disabled(isLoadingMedia)
 
@@ -726,6 +734,7 @@ struct SavedCommunityMessagesScreen: View {
         guard !isLoadingMedia else { return }
         isLoadingMedia = true
         vm.error = nil
+        vm.infoMessage = nil
         defer { isLoadingMedia = false }
         do {
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent("TorpilleExports", isDirectory: true)
@@ -754,8 +763,33 @@ struct SavedCommunityMessagesScreen: View {
                 destination = folder.appendingPathComponent("Torpille-\(UUID().uuidString).\(ext)")
                 try FileManager.default.moveItem(at: temporary, to: destination)
             }
+            // Photos et vidéos : directement dans l’app Photos (pas dans Fichiers).
+            if save, message.type == "image" || message.type == "video" {
+                defer { try? FileManager.default.removeItem(at: destination) }
+                let isVideo = message.type == "video"
+                try await saveToPhotoLibrary(destination, isVideo: isVideo)
+                vm.infoMessage = isVideo ? "Vidéo enregistrée dans Photos." : "Photo enregistrée dans Photos."
+                return
+            }
             exportItem = SavedContentExport(url: destination, save: save)
         } catch { vm.error = userErrorMessage(error) }
+    }
+
+    /// Ajoute le fichier à la photothèque. Seul l’accès « ajout uniquement » est demandé.
+    private func saveToPhotoLibrary(_ fileURL: URL, isVideo: Bool) async throws {
+        var status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+        if status == .notDetermined {
+            status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        }
+        guard status == .authorized || status == .limited else {
+            throw TorpilleError.missingData("Autorise Torpille à ajouter des photos dans Réglages > Torpille > Photos.")
+        }
+        try await PHPhotoLibrary.shared().performChanges {
+            let request = PHAssetCreationRequest.forAsset()
+            let options = PHAssetResourceCreationOptions()
+            options.shouldMoveFile = false
+            request.addResource(with: isVideo ? .video : .photo, fileURL: fileURL, options: options)
+        }
     }
 
     private func savedMessageRow(_ message: Message) -> some View {
@@ -1168,7 +1202,7 @@ private struct SavedStoryPage: View {
                 .foregroundStyle(.white.opacity(0.92))
 
             Text(message.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? message.text! : languageService.phrase("Message texte"))
-                .font(.system(size: 28, weight: .bold, design: .rounded))
+                .font(.system(.title, design: .rounded, weight: .bold))
                 .foregroundStyle(.white)
         }
         .padding(28)

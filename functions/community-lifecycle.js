@@ -42,7 +42,7 @@ function createLifecycle({db, admin, HttpsError}) {
       tx.update(community.ref, {adminUid: context.successor.id});
       for (const request of context.requests) tx.update(request.ref, {adminUid: context.successor.id});
     }
-    notice(tx, community.ref, member, kind);
+    if (community.data().isDefaultCommunity !== true) notice(tx, community.ref, member, kind);
     tx.delete(member.ref);
     cleanProfile(tx, context.user, community.id);
   }
@@ -126,7 +126,11 @@ function createLifecycle({db, admin, HttpsError}) {
         const current = await tx.get(member.ref);
         if (!current.exists) removedUser = await tx.get(db.collection("users").doc(member.id));
       }
-      notice(tx, communityRef, member, kind, after.exists ? member.createTime : admin.firestore.Timestamp.fromDate(new Date(event.time)));
+      // Communauté par défaut (tous les utilisateurs) : pas de message
+      // « X a rejoint / quitté », pour ne pas inonder la discussion.
+      if (community.data().isDefaultCommunity !== true) {
+        notice(tx, communityRef, member, kind, after.exists ? member.createTime : admin.firestore.Timestamp.fromDate(new Date(event.time)));
+      }
       if (removedUser) cleanProfile(tx, removedUser, community.id);
     });
   }

@@ -122,6 +122,10 @@ enum UserFacingError {
     private static let serverMessages: Set<String> = [
         "Les torpilles sont fermées à cet horaire. Tu peux seulement répondre à une torpille reçue.",
         "Attends la fin de l’envoi de la vidéo.",
+        "Tu peux supprimer uniquement tes propres contenus.",
+        "Une torpille ne peut pas être supprimée.",
+        "Ce contenu ne peut pas être supprimé.",
+        "Ce contenu est introuvable.",
         "Cette torpille ne peut plus recevoir de réponse.",
         "Cette torpille appartient à une ancienne adhésion.",
         "Délai dépassé : tu vas être expulsé de cette communauté.",

@@ -11,6 +11,7 @@ const nodemailer = require("nodemailer");
 admin.initializeApp();
 
 const db = admin.firestore();
+const badgeState = require("./badge-state").createBadgeState({db, admin});
 const invitationHandlers = require("./community-invitations").createInvitationHandlers(db, HttpsError);
 exports.getCommunityInvitationCode = onCall({region: "europe-west1"}, invitationHandlers.getCommunityInvitationCode);
 exports.resolveCommunityInvitationCode = onCall({region: "europe-west1"}, invitationHandlers.resolveCommunityInvitationCode);
@@ -22,6 +23,8 @@ const settingsHandlers = require("./community-settings").createSettingsHandlers(
 for (const [name, handler] of Object.entries(settingsHandlers)) {
   exports[name] = onCall({region: "europe-west1"}, handler);
 }
+const pseudoHandlers = require("./pseudo-change").createPseudoHandlers({db, admin, HttpsError});
+exports.changeMyPseudo = onCall({region: "europe-west1"}, pseudoHandlers.changeMyPseudo);
 const storage = admin.storage();
 const IOS_BUNDLE_ID = process.env.IOS_BUNDLE_ID || "com.torpille.ios";
 const REPORT_OWNER_EMAIL = process.env.REPORT_OWNER_EMAIL || process.env.APP_OWNER_EMAIL || "torpille.app@gmail.com";
@@ -671,15 +674,23 @@ async function cleanupInvalidTokens(uid, invalidTokens) {
   await userRef.set(payload, {merge: true});
 }
 
-async function sendPushToUser(uid, {title, body, data}) {
+// unreadCommunityId : la notification signale du nouveau dans cette communauté, qui
+// compte alors dans le badge jusqu’à ce que l’utilisateur l’ouvre (badge-state.js).
+async function sendPushToUser(uid, {title, body, data}, {unreadCommunityId = ""} = {}) {
+  if (unreadCommunityId) {
+    await badgeState.markCommunityUnread(uid, unreadCommunityId).catch((error) => {
+      console.error("badge unread mark failed", {uid, message: error instanceof Error ? error.message : String(error)});
+    });
+  }
   const tokens = await getUserPushTokens(uid);
   if (!tokens.length) {
     console.log("push skipped: no FCM tokens", {uid, title});
     return {successCount: 0, failureCount: 0};
   }
 
+  const badge = await badgeState.badgeCountFor(uid).catch(() => undefined);
   const response = await admin.messaging().sendEachForMulticast(
-      pushPayload(tokens, {title, body, data}, IOS_BUNDLE_ID)
+      pushPayload(tokens, {title, body, data}, IOS_BUNDLE_ID, badge)
   );
 
   const invalidTokens = [];
@@ -758,7 +769,8 @@ async function sendReportEmail(to, subject, text) {
     return {status: "skipped", reason: "smtp-not-configured"};
   }
 
-  const from = process.env.SMTP_FROM || process.env.SMTP_USER || "torpille.app@gmail.com";
+  // Expéditeur toujours identifié par un nom lisible (« Torpille <adresse> »).
+  const from = process.env.SMTP_FROM || `Torpille <${process.env.SMTP_USER || "torpille.app@gmail.com"}>`;
   const transporter = nodemailer.createTransport(config);
   await transporter.sendMail({
     from,
@@ -768,6 +780,19 @@ async function sendReportEmail(to, subject, text) {
   });
   return {status: "sent"};
 }
+
+async function sendHtmlEmail({to, subject, text, html}) {
+  const config = smtpTransportConfig();
+  if (!config) throw new HttpsError("unavailable", "Envoi d'e-mail indisponible.");
+  const from = process.env.SMTP_FROM || `Torpille <${process.env.SMTP_USER || "torpille.app@gmail.com"}>`;
+  await nodemailer.createTransport(config).sendMail({from, to, subject, text, html});
+}
+
+const authEmailHandlers = require("./auth-emails").createAuthEmailHandlers({
+  db, auth: admin.auth(), admin, HttpsError, sendMail: sendHtmlEmail,
+});
+exports.sendMyVerificationEmail = onCall({region: "europe-west1", secrets: [SMTP_PASSWORD]}, authEmailHandlers.sendMyVerificationEmail);
+exports.sendPasswordResetEmail = onCall({region: "europe-west1", secrets: [SMTP_PASSWORD], enforceAppCheck: true}, authEmailHandlers.sendPasswordResetEmail);
 
 async function authEmailForUid(uid) {
   const cleanUid = typeof uid === "string" ? uid.trim() : "";
@@ -786,6 +811,8 @@ function reportReasonTitle(reason) {
       return "Contenu sexuel";
     case "violenceThreat":
       return "Violence ou menace";
+    case "dangerousChallenge":
+      return "Défi dangereux";
     case "hateSpeech":
       return "Discours haineux";
     case "spam":
@@ -864,6 +891,88 @@ async function sendReportEmails(reportId, report, moderationResult) {
     "Signalement Torpille reçu",
     reporterText
   );
+  return results;
+}
+
+function reportContentTypeLabel(contentType) {
+  switch (contentType) {
+    case "message":
+      return "message";
+    case "torpille":
+      return "torpille";
+    case "reel":
+      return "vidéo";
+    case "profile":
+      return "profil";
+    default:
+      return "contenu";
+  }
+}
+
+// Exposé des motifs (DSA, art. 16 et 17) : l'auteur reçoit le motif de la
+// décision et la façon de la contester ; l'auteur du signalement est informé
+// de la suite donnée. Les échecs d'envoi n'empêchent jamais la décision.
+async function sendModerationDecisionNotices(reportId, report, decision, authorEmail = "") {
+  const reporterUid = typeof report.reporterUid === "string" ? report.reporterUid.trim() : "";
+  const reason = typeof report.reason === "string" ? report.reason : "other";
+  const reasonTitle = reportReasonTitle(reason);
+  const contentType = typeof report.contentType === "string" ? report.contentType.trim() : "";
+  const contentId = typeof report.contentId === "string" ? report.contentId.trim() : "";
+  const decidedAt = new Date().toISOString();
+  const contact = REPORT_OWNER_EMAIL || "torpille.app@gmail.com";
+  const results = {author: {status: "skipped", reason: "not-applicable"}, reporter: {status: "skipped"}};
+
+  if (decision === "uphold") {
+    const authorText = [
+      "Bonjour,",
+      "",
+      "Un de tes contenus sur Torpille a été signalé, puis examiné par un modérateur.",
+      "",
+      "Décision : le contenu a été retiré et ton compte a été suspendu.",
+      `Motif : ${reasonTitle}. Ce contenu est contraire aux règles EULA de Torpille, que tu as acceptées à l'inscription.`,
+      `Contenu concerné : ${reportContentTypeLabel(contentType)}${contentId ? ` (référence ${contentId})` : ""}`,
+      `Date de la décision : ${decidedAt}`,
+      report.autoQuarantined ?
+        "Le contenu avait d'abord été masqué automatiquement après plusieurs signalements ; la décision finale a été prise par une personne." :
+        "La décision a été prise par une personne, sans décision automatisée.",
+      "",
+      `Tu peux contester cette décision pendant 6 mois en répondant à cet email ou en écrivant à ${contact}, avec la référence ${reportId}. Ta demande sera réexaminée par une personne qui n'a pas pris la décision initiale, lorsque c'est possible.`,
+      "",
+      "L'équipe Torpille",
+    ].join("\n");
+    try {
+      results.author = await sendReportEmail(authorEmail, "Torpille : décision de modération", authorText);
+    } catch (error) {
+      results.author = {status: "failed"};
+    }
+  }
+
+  if (reporterUid) {
+    const reporterEmail = await authEmailForUid(reporterUid).catch(() => "");
+    const outcome = decision === "uphold" ?
+      "Après examen par un modérateur, le contenu a été retiré et son auteur exclu." :
+      "Après examen par un modérateur, nous n'avons pas constaté de violation des règles de Torpille : le contenu reste en ligne.";
+    const reporterText = [
+      "Bonjour,",
+      "",
+      `Merci pour ton signalement (référence ${reportId}, motif : ${reasonTitle}).`,
+      outcome,
+      "",
+      `Si tu n'es pas d'accord, réponds à cet email ou écris à ${contact} en indiquant la référence ${reportId}.`,
+      "",
+      "L'équipe Torpille",
+    ].join("\n");
+    try {
+      results.reporter = await sendReportEmail(reporterEmail, "Torpille : suite donnée à ton signalement", reporterText);
+    } catch (error) {
+      results.reporter = {status: "failed"};
+    }
+    await sendPushToUser(reporterUid, {
+      title: "Signalement traité",
+      body: decision === "uphold" ? "Le contenu signalé a été retiré." : "Aucune violation constatée : le contenu reste en ligne.",
+      data: {destination: "notificationCenter", type: "reportDecision", reportId},
+    }).catch(() => undefined);
+  }
   return results;
 }
 
@@ -1040,7 +1149,7 @@ async function removeReportedContentAndEjectAuthor(reportRef, report, source, mo
   }, {merge: true});
 }
 
-exports.resolveModerationReport = onCall({region: "europe-west1"}, async (request) => {
+exports.resolveModerationReport = onCall({region: "europe-west1", secrets: [SMTP_PASSWORD]}, async (request) => {
   const moderatorUid = request.auth && request.auth.uid;
   if (!moderatorUid || !moderatorUidsFromEnv().includes(moderatorUid)) {
     throw new HttpsError("permission-denied", "Moderator access required.");
@@ -1058,8 +1167,11 @@ exports.resolveModerationReport = onCall({region: "europe-west1"}, async (reques
     throw new HttpsError("not-found", "Report not found.");
   }
 
+  const report = snapshot.data() || {};
+  // Récupéré avant la suspension : le compte de l'auteur est ensuite désactivé.
+  const authorEmail = decision === "uphold" ? await authEmailForUid(report.authorUid).catch(() => "") : "";
   if (decision === "uphold") {
-    await removeReportedContentAndEjectAuthor(reportRef, snapshot.data() || {}, "moderator", moderatorUid);
+    await removeReportedContentAndEjectAuthor(reportRef, report, "moderator", moderatorUid);
   } else {
     await reportRef.set({
       status: "dismissed",
@@ -1068,6 +1180,15 @@ exports.resolveModerationReport = onCall({region: "europe-west1"}, async (reques
       resolvedAt: admin.firestore.FieldValue.serverTimestamp(),
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
     }, {merge: true});
+  }
+  try {
+    const decisionNotices = await sendModerationDecisionNotices(reportId, report, decision, authorEmail);
+    await reportRef.set({decisionNotices, updatedAt: admin.firestore.FieldValue.serverTimestamp()}, {merge: true});
+  } catch (error) {
+    console.error("resolveModerationReport notices failed", {
+      reportId,
+      message: error instanceof Error ? error.message : String(error),
+    });
   }
   return {status: decision === "uphold" ? "enforced" : "dismissed"};
 });
@@ -1810,12 +1931,12 @@ exports.notifyOnMessageCreated = onDocumentCreated(
           title: communityName,
           body: buildMessageBody(message),
           data: {
-            destination: "notificationCenter",
+            destination: "communityDiscussion",
             communityId,
             type: "message",
             messageId: event.params.messageId,
           },
-        });
+        }, {unreadCommunityId: communityId});
         console.log("notifyOnMessageCreated", {
           communityId,
           recipientUid,
@@ -2077,8 +2198,29 @@ exports.onReportCreated = onDocumentCreated(
 );
 
 
+// Classement global : recopie l'XP de chaque membre dans son profil dès qu'il change.
+const leaderboardXP = require("./leaderboard-xp").createLeaderboardXP({db, admin});
+exports.syncLeaderboardXPOnMemberWrite = onDocumentWritten({
+  region: "europe-west1", document: "communities/{communityId}/members/{memberId}",
+}, leaderboardXP.mirrorMemberXP);
+
+// Communauté par défaut « Nouveaux utilisateurs » (code 00000000) : tout
+// utilisateur au profil complet y est ajouté automatiquement, une fois.
+const defaultCommunity = require("./default-community").createDefaultCommunity({db, admin});
+exports.enrollInDefaultCommunityOnUserWrite = onDocumentWritten({
+  region: "europe-west1", document: "users/{uid}",
+}, defaultCommunity.onUserWritten);
+// Rattrapage quotidien (et premier passage après le déploiement) pour les
+// utilisateurs déjà inscrits avant la création de la communauté par défaut.
+exports.enrollExistingUsersInDefaultCommunity = onSchedule(
+    {region: "europe-west1", schedule: "every 24 hours", maxInstances: 1, timeZone: "Europe/Brussels", timeoutSeconds: 540},
+    async () => { await defaultCommunity.enrollAllUsers(); },
+);
+
 const lifecycle = require("./community-lifecycle").createLifecycle({db, admin, HttpsError});
 exports.leaveCommunity = onCall({region: "europe-west1"}, lifecycle.leave);
+const messageDeletion = require("./message-deletion").createMessageDeletion({db, admin, HttpsError, deleteStorageForMessage});
+exports.deleteMyMessage = onCall({region: "europe-west1"}, messageDeletion.deleteMyMessage);
 exports.recordCommunityMembershipEvent = onDocumentWrittenWithAuthContext({
   region: "europe-west1", document: "communities/{communityId}/members/{memberId}", retry: true,
 }, lifecycle.membershipChanged);
@@ -2103,6 +2245,7 @@ exports.notifyOnCommunitySettingsChanged = onDocumentWritten({
   const members = await ref.collection("members").get();
   for (const member of members.docs) {
     await sendPushToUser(member.id, {title: after.name || "Paramètres de la communauté", body,
-      data: {destination: "communityDiscussion", communityId: event.params.communityId, type: "communitySettingsChanged"}});
+      data: {destination: "communityDiscussion", communityId: event.params.communityId, type: "communitySettingsChanged"}},
+      {unreadCommunityId: event.params.communityId});
   }
 });

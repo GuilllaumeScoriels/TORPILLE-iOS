@@ -130,6 +130,7 @@ struct ProfileHeroBanner: View {
     let xpTotal: Int64
     let photoURL: String?
     let imageData: Data?
+    @State private var isShowingFullPhoto = false
 
     var body: some View {
         HStack(alignment: .center, spacing: 18) {
@@ -144,6 +145,17 @@ struct ProfileHeroBanner: View {
                     .stroke(.white.opacity(0.28), lineWidth: 3)
             }
             .shadow(color: .black.opacity(0.14), radius: 8, x: 0, y: 4)
+            .contentShape(Circle())
+            .onTapGesture {
+                if ProfilePhotoFullScreenView.hasPhoto(imageData: imageData, photoURL: photoURL) {
+                    isShowingFullPhoto = true
+                }
+            }
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel(languageService.phrase("Voir la photo de profil en grand"))
+            .fullScreenCover(isPresented: $isShowingFullPhoto) {
+                ProfilePhotoDataFullScreenView(imageData: imageData, photoURL: photoURL)
+            }
 
             VStack(alignment: .leading, spacing: 8) {
                 Text(languageService.phrase(title))
@@ -263,27 +275,30 @@ struct CompactActionButton: View {
     let title: String
     let systemImage: String
     let accent: ActionAccent
+    /// Version resserrée (moins haute), utilisée pour les listes de filtres.
+    var isDense: Bool = false
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: isDense ? 8 : 10) {
             Image(systemName: systemImage)
-                .font(.headline)
+                .font(isDense ? .subheadline.weight(.semibold) : .headline)
                 .foregroundStyle(.white)
-                .frame(width: 30, height: 30)
+                .frame(width: isDense ? 24 : 30, height: isDense ? 24 : 30)
                 .background(.white.opacity(0.2))
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: isDense ? 8 : 12, style: .continuous))
             Text(languageService.phrase(title))
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.white)
+                .lineLimit(isDense ? 1 : nil)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .frame(minHeight: 48)
+        .padding(.vertical, isDense ? 5 : 8)
+        .frame(minHeight: isDense ? 36 : 48)
         .frame(maxWidth: .infinity, alignment: .leading)
          .background(accent.gradient)
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .shadow(color: accent.tint.opacity(0.16), radius: 10, x: 0, y: 6)
+        .clipShape(RoundedRectangle(cornerRadius: isDense ? 14 : 18, style: .continuous))
+        .shadow(color: accent.tint.opacity(isDense ? 0.10 : 0.16), radius: isDense ? 5 : 10, x: 0, y: isDense ? 3 : 6)
     }
 }
 

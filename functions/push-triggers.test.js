@@ -27,8 +27,14 @@ function server(directRecipientMode) {
     "node:crypto": require("node:crypto"),
     "./community-schedule": require("./community-schedule"),
     "./community-settings": require("./community-settings"),
+    "./pseudo-change": require("./pseudo-change"),
+    "./auth-emails": require("./auth-emails"),
     "./contact-discovery": require("./contact-discovery"),
     "./community-lifecycle": require("./community-lifecycle"),
+    "./leaderboard-xp": require("./leaderboard-xp"),
+    "./default-community": require("./default-community"),
+    "./message-deletion": require("./message-deletion"),
+    "./badge-state": require("./badge-state"),
     "./push-policy": require("./push-policy"),
     "./community-invitations": require("./community-invitations"),
     "firebase-admin": {
@@ -58,6 +64,7 @@ for (const type of ["text", "image", "audio", "video", "file"]) {
     await handlers.notifyOnMessageCreated({params: {communityId: "c1", messageId: "m1"}, data: {data: () => ({senderUid: "sender", senderPseudo: "Alice", type})}});
     assert.deepEqual(sent.flatMap(p => p.tokens).sort(), ["all-android", "all-ios", "default-android", "default-ios"]);
     assert.ok(sent.every(p => p.data.communityId === "c1" && p.android.priority === "high"));
+    assert.ok(sent.every(p => p.data.destination === "communityDiscussion" && p.data.messageId === "m1"));
   });
 }
 
@@ -99,5 +106,7 @@ for (const mode of ["all", "mentionsOnly", "none"]) {
     assert.equal(sent[0].apns.headers["apns-push-type"], "alert");
     assert.equal(sent[0].apns.payload.aps.sound, "default");
     assert.equal(sent[0].data.torpilleId, "t1");
+    assert.equal(sent[0].data.communityId, "c1");
+    assert.equal(sent[0].data.destination, "communityDiscussion");
   });
 }

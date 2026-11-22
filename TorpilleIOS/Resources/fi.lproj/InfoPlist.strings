@@ -1,0 +1,8 @@
+/* Textes localisés de l’Info.plist */
+"CFBundleDisplayName" = "Torpille";
+"CFBundleName" = "Torpille";
+"NSCameraUsageDescription" = "Torpille käyttää kameraa, kun otat kuvan tai tallennat videon. Media voidaan lähettää yhteisöön, jolloin sen jäsenet näkevät sen.";
+"NSContactsUsageDescription" = "Torpille käyttää sallimiesi yhteystietojen puhelinnumeroita löytääkseen henkilöt, jotka ovat ottaneet näkyvyyden käyttöön. Nimiä ei lähetetä eikä osoitekirjaasi tallenneta.";
+"NSLocationWhenInUseUsageDescription" = "Torpille käyttää sijaintiasi vain, jos otat kartalla käyttöön ”Jaa sijaintini automaattisesti”. Se näytetään silloin yhteisöjesi jäsenille. Voit lopettaa jakamisen milloin tahansa.";
+"NSMicrophoneUsageDescription" = "Torpille käyttää mikrofonia, kun nauhoitat ääniviestin tai videon äänen kanssa. Tallenne voidaan lähettää yhteisöön.";
+"NSPhotoLibraryUsageDescription" = "Torpille avaa valitsemasi kuvat ja videot profiilikuvaa tai yhteisössä jakamista varten.";

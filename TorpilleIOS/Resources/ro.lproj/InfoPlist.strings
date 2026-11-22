@@ -1,0 +1,8 @@
+/* Textes localisés de l’Info.plist */
+"CFBundleDisplayName" = "Torpille";
+"CFBundleName" = "Torpille";
+"NSCameraUsageDescription" = "Torpille folosește camera când faci o fotografie sau filmezi un video. Media poate fi trimisă într-o comunitate și va fi vizibilă membrilor.";
+"NSContactsUsageDescription" = "Torpille folosește numerele de telefon ale contactelor pe care le permiți pentru a găsi persoanele care și-au activat vizibilitatea. Numele nu sunt trimise, iar agenda nu este stocată.";
+"NSLocationWhenInUseUsageDescription" = "Torpille îți folosește locația doar dacă activezi pe hartă „Partajează-mi locația automat”. Aceasta este afișată membrilor comunităților tale. Poți opri oricând.";
+"NSMicrophoneUsageDescription" = "Torpille folosește microfonul când înregistrezi un mesaj vocal sau un video cu sunet. Înregistrarea poate fi trimisă într-o comunitate.";
+"NSPhotoLibraryUsageDescription" = "Torpille accesează fotografiile și videoclipurile pe care le alegi pentru poza de profil sau pentru a le partaja într-o comunitate.";

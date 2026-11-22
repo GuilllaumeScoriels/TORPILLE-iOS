@@ -7,6 +7,9 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		C1A0AD00000000000000B001 /* TorpilleAds.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A0AD00000000000000F001 /* TorpilleAds.swift */; };
+		C1A0AD00000000000000B002 /* GoogleMobileAds in Frameworks */ = {isa = PBXBuildFile; productRef = C1A0AD00000000000000D001 /* GoogleMobileAds */; };
+		C1A0AD00000000000000B003 /* UserMessagingPlatform in Frameworks */ = {isa = PBXBuildFile; productRef = C1A0AD00000000000000D002 /* GoogleUserMessagingPlatform */; };
 		0BEBA5E91B29B7C17F92AF60 /* AppRootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8F2BB789A998F6FD183F2B6A /* AppRootView.swift */; };
 		1119E14976977C426AE9BB37 /* HomeAndProfileScreens.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97FABC96850C8A8191A37628 /* HomeAndProfileScreens.swift */; };
 		191377AD30C0FBAD816714D0 /* CommunityManagementScreens.swift in Sources */ = {isa = PBXBuildFile; fileRef = 86115B7A1E697641635A8796 /* CommunityManagementScreens.swift */; };
@@ -40,6 +43,7 @@
 		F12240BDC5EEA6B343059F4F /* VideoPlayerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8AA211DC0CEF2961AE78131A /* VideoPlayerSheet.swift */; };
 		F1653428046986CDF8C8705D /* Services.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6886502F638EEDCBDFCF2712 /* Services.swift */; };
 		F3B8EA371A2F08CD55688377 /* FirebaseStorage in Frameworks */ = {isa = PBXBuildFile; productRef = 531C40D33B3B99A388E7B82C /* FirebaseStorage */; };
+		B10000000000000000000002 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000001 /* InfoPlist.strings */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -53,6 +57,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		C1A0AD00000000000000F001 /* TorpilleAds.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TorpilleAds.swift; sourceTree = "<group>"; };
 		0E329F91D0D4B014C3849EF5 /* Repositories.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Repositories.swift; sourceTree = "<group>"; };
 		2B005BC818E2052555FCF569 /* AppLanguage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppLanguage.swift; sourceTree = "<group>"; };
 		2CC96E05817DAD4955BE79B0 /* VideoMessageRow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoMessageRow.swift; sourceTree = "<group>"; };
@@ -83,6 +88,42 @@
 		C3CDE4B57F9F155C293EE67E /* Extensions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Extensions.swift; sourceTree = "<group>"; };
 		F24FC74282E1CF81716DD9D7 /* OperationDiagnosticsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OperationDiagnosticsTests.swift; sourceTree = "<group>"; };
 		F9D4E14DD9EE6900001E62DF /* TorpilleIOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TorpilleIOSApp.swift; sourceTree = "<group>"; };
+		B10000000000000000000010 /* fr */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = fr; path = fr.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B10000000000000000000011 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B10000000000000000000012 /* es */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = es; path = es.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B10000000000000000000013 /* de */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = de; path = de.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B10000000000000000000014 /* it */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = it; path = it.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B10000000000000000000015 /* pt */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = pt; path = pt.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B10000000000000000000100 /* sq */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = sq; path = sq.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B10000000000000000000101 /* be */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = be; path = be.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B10000000000000000000102 /* bs */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = bs; path = bs.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B10000000000000000000103 /* bg */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = bg; path = bg.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B10000000000000000000104 /* hr */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = hr; path = hr.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B10000000000000000000105 /* cs */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = cs; path = cs.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B10000000000000000000106 /* da */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = da; path = da.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B10000000000000000000107 /* nl */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = nl; path = nl.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B10000000000000000000108 /* et */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = et; path = et.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B10000000000000000000109 /* fi */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = fi; path = fi.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B1000000000000000000010A /* el */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = el; path = el.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B1000000000000000000010B /* hu */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = hu; path = hu.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B1000000000000000000010C /* is */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = is; path = is.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B1000000000000000000010D /* ga */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ga; path = ga.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B1000000000000000000010E /* lv */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = lv; path = lv.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B1000000000000000000010F /* lt */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = lt; path = lt.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B10000000000000000000110 /* lb */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = lb; path = lb.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B10000000000000000000111 /* mk */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = mk; path = mk.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B10000000000000000000112 /* mt */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = mt; path = mt.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B10000000000000000000113 /* nb */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = nb; path = nb.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B10000000000000000000114 /* pl */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = pl; path = pl.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B10000000000000000000115 /* ro */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ro; path = ro.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B10000000000000000000116 /* rm */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = rm; path = rm.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B10000000000000000000117 /* ru */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ru; path = ru.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B10000000000000000000118 /* sr */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = sr; path = sr.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B10000000000000000000119 /* sk */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = sk; path = sk.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B1000000000000000000011A /* sl */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = sl; path = sl.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B1000000000000000000011B /* sv */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = sv; path = sv.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B1000000000000000000011C /* tr */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = tr; path = tr.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B1000000000000000000011D /* uk */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = uk; path = uk.lproj/InfoPlist.strings; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -97,6 +138,8 @@
 				F3B8EA371A2F08CD55688377 /* FirebaseStorage in Frameworks */,
 				E5EF1EF19F3E06F668B4FA48 /* FirebaseCore in Frameworks */,
 				7ECF873982217055D2914031 /* FirebaseAppCheck in Frameworks */,
+				C1A0AD00000000000000B002 /* GoogleMobileAds in Frameworks */,
+				C1A0AD00000000000000B003 /* UserMessagingPlatform in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -180,6 +223,7 @@
 				529BB5E7D1503AE8AE08149D /* AppEnvironment.swift */,
 				2B005BC818E2052555FCF569 /* AppLanguage.swift */,
 				C3CDE4B57F9F155C293EE67E /* Extensions.swift */,
+				C1A0AD00000000000000F001 /* TorpilleAds.swift */,
 				6634C3E76FAFDB49546301F0 /* TorpilleError.swift */,
 				F9D4E14DD9EE6900001E62DF /* TorpilleIOSApp.swift */,
 			);
@@ -222,6 +266,7 @@
 				7CF9380A20A6DDDE15280E09 /* Assets.xcassets */,
 				2EC57E693A36D9076F6ACD7A /* GoogleService-Info.plist */,
 				A10000000000000000000001 /* PrivacyInfo.xcprivacy */,
+				B10000000000000000000001 /* InfoPlist.strings */,
 				74F2CE85C47077B0755CDEC0 /* Info.plist */,
 			);
 			path = Resources;
@@ -269,6 +314,8 @@
 				531C40D33B3B99A388E7B82C /* FirebaseStorage */,
 				E4083DDC571C6B8CCA46FABE /* FirebaseCore */,
 				FD169FB567F235A78A78B6BC /* FirebaseAppCheck */,
+				C1A0AD00000000000000D001 /* GoogleMobileAds */,
+				C1A0AD00000000000000D002 /* GoogleUserMessagingPlatform */,
 			);
 			productName = TorpilleIOS;
 			productReference = 4F1AFF34B6B98850646EEB64 /* TorpilleIOS.app */;
@@ -284,16 +331,53 @@
 				LastUpgradeCheck = 1430;
 			};
 			buildConfigurationList = E71B9C28DE744848F9ED60E4 /* Build configuration list for PBXProject "TorpilleIOS" */;
-			developmentRegion = en;
+			developmentRegion = fr;
 			hasScannedForEncodings = 0;
 			knownRegions = (
 				Base,
+				fr,
 				en,
+				es,
+				de,
+				it,
+				pt,
+				sq,
+				be,
+				bs,
+				bg,
+				hr,
+				cs,
+				da,
+				nl,
+				et,
+				fi,
+				el,
+				hu,
+				is,
+				ga,
+				lv,
+				lt,
+				lb,
+				mk,
+				mt,
+				nb,
+				pl,
+				ro,
+				rm,
+				ru,
+				sr,
+				sk,
+				sl,
+				sv,
+				tr,
+				uk,
 			);
 			mainGroup = A566BC18BBD6DDBDFE6F5CE9;
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
 				B59F5B4287AF1C7DFEE3C5DE /* XCRemoteSwiftPackageReference "firebase-ios-sdk" */,
+				C1A0AD00000000000000E001 /* XCRemoteSwiftPackageReference "swift-package-manager-google-mobile-ads" */,
+				C1A0AD00000000000000E002 /* XCRemoteSwiftPackageReference "swift-package-manager-google-user-messaging-platform" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 2421BAF66EA5CFFA2AB5117A /* Products */;
@@ -314,6 +398,7 @@
 				3F40498BB3C640175217D86A /* Assets.xcassets in Resources */,
 				9FB1ED895889D72411483B33 /* GoogleService-Info.plist in Resources */,
 				A10000000000000000000002 /* PrivacyInfo.xcprivacy in Resources */,
+				B10000000000000000000002 /* InfoPlist.strings in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -325,6 +410,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				C427DB57A47F820B4B9A11D9 /* AppEnvironment.swift in Sources */,
+				C1A0AD00000000000000B001 /* TorpilleAds.swift in Sources */,
 				B418C8F86BB63820EBC4E650 /* AppLanguage.swift in Sources */,
 				0BEBA5E91B29B7C17F92AF60 /* AppRootView.swift in Sources */,
 				2EF964A1ECE7F6E83640CFC2 /* AuthAndProfileScreens.swift in Sources */,
@@ -366,6 +452,52 @@
 			targetProxy = 588868189D4A6C203D30C998 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
+
+/* Begin PBXVariantGroup section */
+		B10000000000000000000001 /* InfoPlist.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				B10000000000000000000010 /* fr */,
+				B10000000000000000000011 /* en */,
+				B10000000000000000000012 /* es */,
+				B10000000000000000000013 /* de */,
+				B10000000000000000000014 /* it */,
+				B10000000000000000000015 /* pt */,
+				B10000000000000000000100 /* sq */,
+				B10000000000000000000101 /* be */,
+				B10000000000000000000102 /* bs */,
+				B10000000000000000000103 /* bg */,
+				B10000000000000000000104 /* hr */,
+				B10000000000000000000105 /* cs */,
+				B10000000000000000000106 /* da */,
+				B10000000000000000000107 /* nl */,
+				B10000000000000000000108 /* et */,
+				B10000000000000000000109 /* fi */,
+				B1000000000000000000010A /* el */,
+				B1000000000000000000010B /* hu */,
+				B1000000000000000000010C /* is */,
+				B1000000000000000000010D /* ga */,
+				B1000000000000000000010E /* lv */,
+				B1000000000000000000010F /* lt */,
+				B10000000000000000000110 /* lb */,
+				B10000000000000000000111 /* mk */,
+				B10000000000000000000112 /* mt */,
+				B10000000000000000000113 /* nb */,
+				B10000000000000000000114 /* pl */,
+				B10000000000000000000115 /* ro */,
+				B10000000000000000000116 /* rm */,
+				B10000000000000000000117 /* ru */,
+				B10000000000000000000118 /* sr */,
+				B10000000000000000000119 /* sk */,
+				B1000000000000000000011A /* sl */,
+				B1000000000000000000011B /* sv */,
+				B1000000000000000000011C /* tr */,
+				B1000000000000000000011D /* uk */,
+			);
+			name = InfoPlist.strings;
+			sourceTree = "<group>";
+		};
+/* End PBXVariantGroup section */
 
 /* Begin XCBuildConfiguration section */
 		1AA14D559172CFC12E892CE5 /* Release */ = {
@@ -430,9 +562,14 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = TorpilleIOS/TorpilleIOS.entitlements;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-weak_framework",
+					Translation,
+				);
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 21;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = BBYGKJS8JX;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -441,7 +578,7 @@
 				INFOPLIST_KEY_FirebaseAppDelegateProxyEnabled = NO;
 				INFOPLIST_KEY_LSApplicationQueriesSchemes = "https torpille";
 				INFOPLIST_KEY_NSCameraUsageDescription = "Torpille utilise la caméra lorsque tu choisis de prendre une photo ou de filmer une vidéo. Par exemple, le média capturé peut être envoyé dans une communauté et sera alors visible par ses membres.";
-				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Torpille utilise ta position uniquement après confirmation d’un pointage manuel pour l’afficher aux membres de tes communautés sur la carte pendant 30 minutes. Aucun pointage automatique. Tu peux refuser ou retirer ta position à tout moment.";
+				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Torpille utilise ta position seulement si tu actives « Partager ma position automatiquement » sur la carte. Elle est alors mise à jour quand l’app est ouverte et montrée aux membres de tes communautés avec l’heure de la mise à jour. Tu peux arrêter le partage à tout moment.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Torpille utilise le microphone lorsque tu enregistres un message vocal ou une vidéo avec du son. Par exemple, cet enregistrement peut être envoyé dans une communauté et écouté par ses membres.";
 				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "Torpille accède aux photos et vidéos que tu sélectionnes afin de définir ta photo de profil ou de partager un média dans une communauté. Par exemple, une vidéo sélectionnée sera téléversée et visible par les membres de cette communauté.";
 				INFOPLIST_KEY_UIBackgroundModes = "remote-notification";
@@ -452,7 +589,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0.7;
+				MARKETING_VERSION = 1.0.10;
 				PRODUCT_NAME = TorpilleIOS;
 				SDKROOT = iphoneos;
 				STRIP_INSTALLED_PRODUCT = NO;
@@ -545,9 +682,14 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = TorpilleIOS/TorpilleIOS.entitlements;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-weak_framework",
+					Translation,
+				);
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 21;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = BBYGKJS8JX;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -556,7 +698,7 @@
 				INFOPLIST_KEY_FirebaseAppDelegateProxyEnabled = NO;
 				INFOPLIST_KEY_LSApplicationQueriesSchemes = "https torpille";
 				INFOPLIST_KEY_NSCameraUsageDescription = "Torpille utilise la caméra lorsque tu choisis de prendre une photo ou de filmer une vidéo. Par exemple, le média capturé peut être envoyé dans une communauté et sera alors visible par ses membres.";
-				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Torpille utilise ta position uniquement après confirmation d’un pointage manuel pour l’afficher aux membres de tes communautés sur la carte pendant 30 minutes. Aucun pointage automatique. Tu peux refuser ou retirer ta position à tout moment.";
+				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Torpille utilise ta position seulement si tu actives « Partager ma position automatiquement » sur la carte. Elle est alors mise à jour quand l’app est ouverte et montrée aux membres de tes communautés avec l’heure de la mise à jour. Tu peux arrêter le partage à tout moment.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Torpille utilise le microphone lorsque tu enregistres un message vocal ou une vidéo avec du son. Par exemple, cet enregistrement peut être envoyé dans une communauté et écouté par ses membres.";
 				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "Torpille accède aux photos et vidéos que tu sélectionnes afin de définir ta photo de profil ou de partager un média dans une communauté. Par exemple, une vidéo sélectionnée sera téléversée et visible par les membres de cette communauté.";
 				INFOPLIST_KEY_UIBackgroundModes = "remote-notification";
@@ -567,7 +709,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0.7;
+				MARKETING_VERSION = 1.0.10;
 				PRODUCT_NAME = TorpilleIOS;
 				SDKROOT = iphoneos;
 				STRIP_INSTALLED_PRODUCT = NO;
@@ -632,6 +774,22 @@
 				minimumVersion = 11.10.0;
 			};
 		};
+		C1A0AD00000000000000E001 /* XCRemoteSwiftPackageReference "swift-package-manager-google-mobile-ads" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/googleads/swift-package-manager-google-mobile-ads.git";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 13.0.0;
+			};
+		};
+		C1A0AD00000000000000E002 /* XCRemoteSwiftPackageReference "swift-package-manager-google-user-messaging-platform" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/googleads/swift-package-manager-google-user-messaging-platform.git";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 3.0.0;
+			};
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -669,6 +827,16 @@
 			isa = XCSwiftPackageProductDependency;
 			package = B59F5B4287AF1C7DFEE3C5DE /* XCRemoteSwiftPackageReference "firebase-ios-sdk" */;
 			productName = FirebaseAppCheck;
+		};
+		C1A0AD00000000000000D001 /* GoogleMobileAds */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = C1A0AD00000000000000E001 /* XCRemoteSwiftPackageReference "swift-package-manager-google-mobile-ads" */;
+			productName = GoogleMobileAds;
+		};
+		C1A0AD00000000000000D002 /* GoogleUserMessagingPlatform */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = C1A0AD00000000000000E002 /* XCRemoteSwiftPackageReference "swift-package-manager-google-user-messaging-platform" */;
+			productName = GoogleUserMessagingPlatform;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

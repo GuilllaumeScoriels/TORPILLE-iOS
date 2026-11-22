@@ -44,13 +44,8 @@ service cloud.firestore {
     }
 
     function hasCompleteProfile() {
+      // Prénom et nom sont facultatifs depuis le 22/11/2026 : seul le pseudo est exigé.
       return myProfileExists()
-        && ("firstName" in myProfile())
-        && myProfile().firstName is string
-        && myProfile().firstName.size() > 0
-        && ("lastName" in myProfile())
-        && myProfile().lastName is string
-        && myProfile().lastName.size() > 0
         && ("pseudo" in myProfile())
         && myProfile().pseudo is string
         && myProfile().pseudo.size() >= 3
@@ -381,6 +376,7 @@ service cloud.firestore {
 
     function isValidMessageCreate(communityId, messageId) {
       return isSignedIn()
+        && isCommunityParticipant(communityId)
         && request.resource.data.senderUid == myUid()
         && (
           !("id" in request.resource.data)
@@ -388,6 +384,11 @@ service cloud.firestore {
           || request.resource.data.id == messageId
         )
         && request.resource.data.type in ["text", "image", "video", "audio"]
+        && (!("replyToMessageId" in request.resource.data)
+          || (request.resource.data.replyToMessageId is string
+            && request.resource.data.replyToMessageId.size() > 0
+            && request.resource.data.replyToMessageId.size() <= 1500
+            && exists(/databases/$(database)/documents/communities/$(communityId)/messages/$(request.resource.data.replyToMessageId))))
         && isStringOrNull("senderPseudo")
         && isStringOrNull("text")
         && isStringOrNull("imageUrl")
@@ -659,16 +660,34 @@ service cloud.firestore {
         && (
           // Check push-only writes before the full profile validation, which can
           // exhaust Firestore's expression budget on existing complete profiles.
+          // Les mises à jour ciblées (position, mode fantôme, XP du classement…)
+          // sont vérifiées AVANT la validation complète du profil : celle-ci peut
+          // dépasser le budget d'expressions de Firestore et faire refuser
+          // toute la requête (« Cette action n'est pas autorisée avec ce compte »).
           isValidPushTokensOnlyUpdate(uid)
-          || (isSignedIn() && isValidUserDocument(uid))
+          || isValidLocationOnlyUserUpdate(uid)
+          || isValidGhostModeOnlyUpdate(uid)
           || isValidXPOnlyUserUpdate(uid)
           || isValidCommunityIdsOnlyUpdate(uid)
           || isValidPinnedCommunitiesOnlyUpdate(uid)
-          || isValidGhostModeOnlyUpdate(uid)
-          || isValidLocationOnlyUserUpdate(uid)
+          || (isSignedIn() && isValidUserDocument(uid))
         );
 
       allow delete: if isSignedIn() && myUid() == uid;
+
+      // Badge de l’icône : le serveur ajoute les communautés avec du nouveau ;
+      // l’utilisateur peut seulement en retirer (quand il ouvre la communauté).
+      match /badge/{docId} {
+        allow read: if isSignedIn() && myUid() == uid;
+        allow update: if isSignedIn()
+          && myUid() == uid
+          && docId == "state"
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["unreadCommunities"])
+          && request.resource.data.get("unreadCommunities", {}) is map
+          && resource.data.get("unreadCommunities", {}).keys().hasAll(
+            request.resource.data.get("unreadCommunities", {}).keys());
+        allow create, delete: if false;
+      }
 
       match /notificationPreferences/{communityId} {
         allow read: if isSignedIn() && myUid() == uid;
@@ -843,7 +862,7 @@ service cloud.firestore {
         ])
         && request.resource.data.contentId is string
         && request.resource.data.contentType in ["message", "torpille", "reel", "profile"]
-        && request.resource.data.reason in ["harassment", "sexualContent", "violenceThreat", "hateSpeech", "spam", "unwantedContent", "other"]
+        && request.resource.data.reason in ["harassment", "sexualContent", "violenceThreat", "dangerousChallenge", "hateSpeech", "spam", "unwantedContent", "other"]
         && request.resource.data.status == "open"
         && isStringOrNull("communityId")
         && isStringOrNull("authorUid")

@@ -1,0 +1,8 @@
+/* Textes localisés de l’Info.plist */
+"CFBundleDisplayName" = "Torpille";
+"CFBundleName" = "Torpille";
+"NSCameraUsageDescription" = "Torpille naudoja kamerą, kai fotografuoji ar filmuoji. Mediją galima išsiųsti į bendruomenę, ir tada ją matys jos nariai.";
+"NSContactsUsageDescription" = "Torpille naudoja tavo leistų kontaktų telefono numerius, kad rastų žmones, įjungusius matomumą. Vardai nesiunčiami, o adresų knyga nesaugoma.";
+"NSLocationWhenInUseUsageDescription" = "Torpille naudoja tavo vietą tik tada, kai žemėlapyje įjungi „Automatiškai bendrinti mano vietą“. Tada ją mato tavo bendruomenių nariai. Bendrinti gali nustoti bet kada.";
+"NSMicrophoneUsageDescription" = "Torpille naudoja mikrofoną, kai įrašai balso žinutę ar vaizdo įrašą su garsu. Įrašą galima išsiųsti į bendruomenę.";
+"NSPhotoLibraryUsageDescription" = "Torpille atidaro tavo pasirinktas nuotraukas ir vaizdo įrašus profilio nuotraukai ar bendrinimui bendruomenėje.";

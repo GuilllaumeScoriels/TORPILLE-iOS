@@ -68,3 +68,5 @@ signing.properties
 *.p8
 *.p12
 *.mobileprovision
+
+_backup_claude_*/

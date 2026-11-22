@@ -1,0 +1,8 @@
+/* Textes localisés de l’Info.plist */
+"CFBundleDisplayName" = "Torpille";
+"CFBundleName" = "Torpille";
+"NSCameraUsageDescription" = "Torpille, fotoğraf çektiğinde veya video kaydettiğinde kamerayı kullanır. Medya bir topluluğa gönderilebilir ve üyeler tarafından görülebilir.";
+"NSContactsUsageDescription" = "Torpille, görünürlüğünü açmış kişileri bulmak için izin verdiğin kişilerin telefon numaralarını kullanır. İsimler gönderilmez ve rehberin saklanmaz.";
+"NSLocationWhenInUseUsageDescription" = "Torpille konumunu yalnızca haritada “Konumumu otomatik paylaş” seçeneğini açarsan kullanır. Konumun o zaman topluluklarının üyelerine gösterilir. İstediğin zaman durdurabilirsin.";
+"NSMicrophoneUsageDescription" = "Torpille, sesli mesaj veya sesli video kaydettiğinde mikrofonu kullanır. Kayıt bir topluluğa gönderilebilir.";
+"NSPhotoLibraryUsageDescription" = "Torpille, profil fotoğrafın için veya bir toplulukta paylaşmak için seçtiğin fotoğraf ve videoları açar.";

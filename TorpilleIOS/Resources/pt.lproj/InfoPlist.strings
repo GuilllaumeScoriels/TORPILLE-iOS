@@ -1,0 +1,8 @@
+/* Textes localisés de l’Info.plist */
+"CFBundleDisplayName" = "Torpille";
+"CFBundleName" = "Torpille";
+"NSCameraUsageDescription" = "O Torpille usa a câmera quando você escolhe tirar uma foto ou gravar um vídeo. Por exemplo, a mídia capturada pode ser enviada para uma comunidade e ficará visível para os membros dela.";
+"NSContactsUsageDescription" = "O Torpille usa os números dos contatos que você autoriza para encontrar quem ativou a própria visibilidade. Os nomes não são enviados e sua agenda não é armazenada no servidor.";
+"NSLocationWhenInUseUsageDescription" = "O Torpille usa sua localização somente se você ativar “Compartilhar minha localização automaticamente” no mapa. Ela é então atualizada enquanto o app está aberto e mostrada aos membros das suas comunidades com o horário da atualização. Você pode parar de compartilhar a qualquer momento.";
+"NSMicrophoneUsageDescription" = "O Torpille usa o microfone quando você grava uma mensagem de voz ou um vídeo com som. Por exemplo, essa gravação pode ser enviada para uma comunidade e ouvida pelos membros dela.";
+"NSPhotoLibraryUsageDescription" = "O Torpille acessa as fotos e os vídeos que você seleciona para definir sua foto de perfil ou compartilhar mídia em uma comunidade. Por exemplo, um vídeo selecionado será enviado e ficará visível para os membros dessa comunidade.";

@@ -19,13 +19,17 @@ struct AppRootView: View {
     @ObservedObject private var notificationService: NotificationCenterService
     @State private var mainSelectedTab = 0
     @State private var communityBackDragOffset: CGFloat = 0
+    /// Introduction à montrer après la création d'un compte (gardée même si
+    /// l'app est fermée pendant la saisie du profil).
+    @AppStorage("torpille.pendingAppIntro") private var pendingAppIntro = false
 
     init(viewModel: AppRootViewModel) {
         _viewModel = StateObject(wrappedValue: viewModel)
         _launchLocationSyncViewModel = StateObject(
             wrappedValue: LaunchLocationSyncViewModel(
                 authRepository: viewModel.env.authRepository,
-                repo: viewModel.env.communityRepository
+                repo: viewModel.env.communityRepository,
+                locationService: viewModel.env.locationService
             )
         )
         _languageService = ObservedObject(wrappedValue: viewModel.env.languageService)
@@ -43,8 +47,17 @@ struct AppRootView: View {
                     AuthScreen(onSignedIn: {
                         try await viewModel.finishAuthentication()
                     }, onSignedUp: {
-                        viewModel.route = .profile
-                    }, env: viewModel.env)
+                        try await viewModel.finishAuthentication()
+                        pendingAppIntro = true
+                    }, hasPendingInvitation: viewModel.pendingJoinCommunityId != nil, env: viewModel.env)
+                case .verifyEmail:
+                    VerifyEmailScreen(env: viewModel.env, onVerified: {
+                        try await viewModel.finishAuthentication()
+                    }, onSignedOut: {
+                        pendingAppIntro = false
+                        viewModel.env.notificationCenterService.resetForSignedOutUser()
+                        viewModel.route = .auth
+                    })
                 case .profile:
                     ProfileSetupScreen(onDone: {
                         Task { await viewModel.resumePendingJoinIfPossible() }
@@ -87,6 +100,8 @@ struct AppRootView: View {
                     NotificationCenterScreen(env: viewModel.env, onBack: { viewModel.route = .home })
                 }
             }
+            // L'onglet Carte s'affiche en plein écran : pas de barre de navigation.
+            .toolbar(isFullScreenMapTab ? .hidden : .automatic, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     if shouldShowHomeTopActions {
@@ -125,6 +140,13 @@ struct AppRootView: View {
                 }
             }
         }
+        .fullScreenCover(isPresented: Binding(
+            get: { pendingAppIntro && viewModel.route == .home },
+            set: { if !$0 { pendingAppIntro = false } }
+        )) {
+            AppIntroView(languageService: languageService) { pendingAppIntro = false }
+                .environmentObject(languageService)
+        }
         .onOpenURL { url in
             if !Auth.auth().canHandle(url) { viewModel.handleIncomingURL(url) }
         }
@@ -142,22 +164,45 @@ struct AppRootView: View {
                 await launchLocationSyncViewModel.syncOnAppActive()
             }
         }
-        .onReceive(viewModel.env.notificationCenterService.$navigationTarget) { target in
-            guard let target else { return }
-            guard viewModel.route != .profile, viewModel.route != .auth, viewModel.route != .splash else { return }
-            if target == "communityDiscussion",
-               let communityId = viewModel.env.notificationCenterService.navigationCommunityId {
-                mainSelectedTab = 1
-                viewModel.env.notificationCenterService.navigationTarget = nil
-                viewModel.env.notificationCenterService.navigationCommunityId = nil
-                viewModel.openCommunityFromNotification(communityId)
-            } else if target == "notificationCenter" {
-                viewModel.env.notificationCenterService.navigationTarget = nil
-                viewModel.openNotificationCenter()
+        .task(id: scenePhase == .active) {
+            // Partage automatique de la position (si activé) tant que l'app est ouverte.
+            guard scenePhase == .active else { return }
+            await launchLocationSyncViewModel.runAutoLocationWhileActive()
+        }
+        .onReceive(notificationService.$pendingNavigation) { target in
+            Task { @MainActor in openPendingNotification(target) }
+        }
+        .onChange(of: viewModel.route) { oldRoute, newRoute in
+            if case .community = oldRoute, oldRoute != newRoute {
+                if case .community(let communityId) = newRoute,
+                   viewModel.communityNotificationFocus?.communityId == communityId {
+                    // Keep the focus supplied by the notification opening this community.
+                } else {
+                    viewModel.communityNotificationFocus = nil
+                }
             }
+            openPendingNotification(notificationService.pendingNavigation)
         }
         .environment(\.locale, languageService.locale)
         .environmentObject(languageService)
+    }
+
+    private func openPendingNotification(_ target: NotificationNavigation?) {
+        guard let target, notificationService.pendingNavigation?.id == target.id,
+              viewModel.route.acceptsNotificationNavigation else { return }
+        notificationService.pendingNavigation = nil
+        mainSelectedTab = 1
+        if let communityId = target.communityId, target.destination == "communityDiscussion" {
+            viewModel.openCommunityFromNotification(communityId, focus: target)
+        } else if let communityId = target.communityId, target.destination == "communityInfo" {
+            viewModel.route = .communityInfo(communityId)
+        } else {
+            viewModel.openNotificationCenter()
+        }
+    }
+
+    private var isFullScreenMapTab: Bool {
+        viewModel.route == .home && mainSelectedTab == 4
     }
 
     private var shouldShowHomeTopActions: Bool {
@@ -187,6 +232,7 @@ struct AppRootView: View {
                 CommunityScreen(
                     env: viewModel.env,
                     communityId: communityId,
+                    notificationFocus: viewModel.communityNotificationFocus?.communityId == communityId ? viewModel.communityNotificationFocus : nil,
                     onBack: {
                         finishCommunityBack()
                     },
@@ -194,6 +240,7 @@ struct AppRootView: View {
                         viewModel.route = .communityInfo(communityId)
                     }
                 )
+                .id(viewModel.communityNotificationFocus?.id.uuidString ?? communityId)
                 .background(Color(.systemBackground))
                 .clipShape(RoundedRectangle(cornerRadius: communityBackDragOffset > 0 ? 20 : 0, style: .continuous))
                 .shadow(color: Color.black.opacity(communityBackDragOffset > 0 ? 0.18 : 0), radius: 18, x: -4, y: 0)
@@ -323,5 +370,106 @@ struct MainTabView: View {
         .toolbarColorScheme(.light, for: .tabBar)
         .environment(\.locale, languageService.locale)
         .environmentObject(languageService)
+    }
+}
+
+/// Courte introduction montrée une seule fois, juste après la création d'un
+/// compte (une fois le profil terminé) : présente les principales fonctionnalités.
+struct AppIntroView: View {
+    @ObservedObject var languageService: AppLanguageService
+    let onFinish: () -> Void
+    @State private var page = 0
+
+    private struct Step: Identifiable {
+        let id: Int
+        let symbol: String
+        let title: String
+        let text: String
+    }
+
+    private var steps: [Step] {
+        var values: [Step] = [
+            Step(id: 0, symbol: "paperplane.fill", title: "Bienvenue sur Torpille !",
+                 text: "Lance des défis vidéo à tes amis et relève les leurs. Voici l’essentiel en quelques étapes."),
+            Step(id: 1, symbol: "person.3.fill", title: "Rejoins des communautés",
+                 text: "Crée une communauté, invite tes amis avec son code, ou rejoins-en une. Tu fais déjà partie de la communauté « Nouveaux utilisateurs »."),
+            Step(id: 2, symbol: "video.fill", title: "Envoie des torpilles",
+                 text: "Une torpille est un défi vidéo envoyé à un membre : il doit répondre en vidéo avant la fin du délai de la communauté."),
+        ]
+        #if !NO_CONTESTS
+        values.append(Step(id: 3, symbol: "trophy.fill", title: "Gagne de l’XP",
+                           text: "Relève les torpilles à temps pour gagner de l’XP et grimper au classement."))
+        #endif
+        values.append(Step(id: 4, symbol: "map.fill", title: "Retrouve tes amis sur la carte",
+                           text: "Partage ta position avec tes communautés, ou active le mode fantôme pour la cacher."))
+        return values
+    }
+
+    private let introRed = Color(red: 0.83, green: 0.10, blue: 0.16)
+
+    var body: some View {
+        let allSteps = self.steps
+        let isLast = page >= allSteps.count - 1
+
+        VStack(spacing: 0) {
+            HStack {
+                Spacer()
+                if !isLast {
+                    Button(languageService.phrase("Passer"), action: onFinish)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.9))
+                }
+            }
+            .frame(height: 44)
+            .padding(.horizontal)
+
+            TabView(selection: $page) {
+                ForEach(Array(allSteps.enumerated()), id: \.element.id) { index, step in
+                    VStack(spacing: 24) {
+                        Spacer()
+                        Image(systemName: step.symbol)
+                            .font(.system(size: 64, weight: .semibold))
+                            .foregroundStyle(introRed)
+                            .frame(width: 140, height: 140)
+                            .background(.white)
+                            .clipShape(RoundedRectangle(cornerRadius: 36, style: .continuous))
+                            .shadow(color: .black.opacity(0.18), radius: 16, x: 0, y: 8)
+                        Text(languageService.phrase(step.title))
+                            .font(.system(.title2, design: .rounded, weight: .bold))
+                            .foregroundStyle(.white)
+                            .multilineTextAlignment(.center)
+                        Text(languageService.phrase(step.text))
+                            .font(.body)
+                            .foregroundStyle(.white.opacity(0.92))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 32)
+                        Spacer()
+                        Spacer()
+                    }
+                    .tag(index)
+                }
+            }
+            .tabViewStyle(.page(indexDisplayMode: .always))
+
+            Button {
+                if isLast {
+                    onFinish()
+                } else {
+                    withAnimation { page += 1 }
+                }
+            } label: {
+                Text(languageService.phrase(isLast ? "C’est parti !" : "Suivant"))
+                    .font(.headline)
+                    .foregroundStyle(introRed)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 52)
+                    .background(.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+            .padding(.horizontal, 24)
+            .padding(.bottom, 24)
+        }
+        .background(introRed.ignoresSafeArea())
+        .interactiveDismissDisabled()
     }
 }

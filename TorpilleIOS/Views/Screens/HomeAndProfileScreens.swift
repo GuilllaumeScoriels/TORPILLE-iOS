@@ -8,6 +8,7 @@ import UserNotifications
 
 struct HomeScreen: View {
     @StateObject private var announcementStore = HomeAnnouncementStore()
+    @State private var isShowingFullProfilePhoto = false
     @StateObject private var vm: HomeViewModel
     @ObservedObject private var notificationService: NotificationCenterService
     @ObservedObject private var languageService: AppLanguageService
@@ -89,6 +90,8 @@ struct HomeScreen: View {
                 if vm.isLoadingCommunities {
                     TorpilleLoadingView().frame(maxWidth: .infinity).padding()
                 }
+                TorpilleBannerAd(label: languageService.phrase("Publicité"))
+
                 SectionTitleView(title: languageService.phrase("Actions rapides"), subtitle: "")
 
                 Button(action: onCreateCommunity) {
@@ -142,12 +145,20 @@ struct HomeScreen: View {
             notificationService.start()
         }
         .onDisappear { announcementStore.stop() }
+        .task { await TorpilleAdsManager.shared.startIfNeeded() }
     }
 
     private var profileSummaryCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 14) {
-                Button(action: onOpenProfile) {
+                Button {
+                    // Toucher la photo l'affiche en grand ; sans photo, on ouvre le profil.
+                    if ProfilePhotoFullScreenView.hasPhoto(imageData: nil, photoURL: vm.me?.photoUrl) {
+                        isShowingFullProfilePhoto = true
+                    } else {
+                        onOpenProfile()
+                    }
+                } label: {
                     ProfileAvatarImageView(
                         imageData: nil,
                         photoURL: vm.me?.photoUrl,
@@ -157,7 +168,10 @@ struct HomeScreen: View {
                     .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(languageService.phrase("Ouvrir le profil"))
+                .accessibilityLabel(languageService.phrase("Voir la photo de profil en grand"))
+                .fullScreenCover(isPresented: $isShowingFullProfilePhoto) {
+                    ProfilePhotoDataFullScreenView(imageData: nil, photoURL: vm.me?.photoUrl)
+                }
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text(vm.me?.pseudo ?? languageService.phrase("Utilisateur"))
@@ -230,6 +244,18 @@ struct CommunitiesTabScreen: View {
                     cornerSymbol: "flag.fill",
                     accent: .violet
                 )
+
+                // Le champ du code reste accessible même quand l'utilisateur a
+                // déjà des communautés (ex. la communauté par défaut).
+                if !isInvitationFieldVisible {
+                    Button {
+                        revealInvitationField(focus: true)
+                    } label: {
+                        Label(languageService.phrase("Rejoindre avec un code"), systemImage: "number.circle.fill")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                }
 
                 if vm.isLoadingCommunities {
                     TorpilleLoadingView().frame(maxWidth: .infinity).padding()
@@ -394,6 +420,7 @@ private struct CommunitiesPullOffsetKey: PreferenceKey {
 }
 
 struct UserProfileScreen: View {
+    @ObservedObject private var ads = TorpilleAdsManager.shared
     @StateObject private var vm: HomeViewModel
     @ObservedObject private var languageService: AppLanguageService
     @State private var firstNameDraft = ""
@@ -518,6 +545,16 @@ struct UserProfileScreen: View {
                     }
                     Link(destination: AppExternalLinks.support) {
                         Label(languageService.phrase("Support et contact"), systemImage: "envelope.fill")
+                    }
+                    Link(destination: AppExternalLinks.legalNotice) {
+                        Label(languageService.phrase("Mentions légales"), systemImage: "building.columns.fill")
+                    }
+                    if ads.isPrivacyOptionsRequired {
+                        Button {
+                            Task { await TorpilleAdsManager.shared.presentPrivacyOptions() }
+                        } label: {
+                            Label(languageService.phrase("Choix publicitaires"), systemImage: "megaphone.fill")
+                        }
                     }
                 }
                 .padding(18)
@@ -666,9 +703,9 @@ struct UserProfileScreen: View {
     }
 
     private var profileLanguagePicker: some View {
-        Picker(languageService.text(.appLanguage), selection: $languageService.language) {
-            ForEach(AppLanguage.allCases) { language in
-                Text(language.nativeLabel).tag(language)
+        Picker(languageService.text(.appLanguage), selection: $languageService.choice) {
+            ForEach(LanguageChoice.menuOrder) { choice in
+                Text(choice.menuLabel).tag(choice)
             }
         }
         .padding()
@@ -768,6 +805,21 @@ struct UserProfileScreen: View {
                 .font(.headline)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
+            TextField(languageService.text(.profilePseudoPlaceholder), text: $pseudoDraft)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .padding()
+                .background(Color(.secondarySystemGroupedBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+
+            if vm.me?.termsAcceptedAt == nil || vm.me?.moderationRulesAcceptedAt == nil {
+                Toggle(languageService.phrase("J’accepte les règles EULA et la politique de confidentialité"), isOn: $acceptsTermsDraft)
+            }
+
+            Text(languageService.phrase("Informations facultatives"))
+                .font(.headline)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
             TextField(languageService.phrase("Prénom"), text: $firstNameDraft)
                 .textContentType(.givenName)
                 .textInputAutocapitalization(.words)
@@ -781,21 +833,6 @@ struct UserProfileScreen: View {
                 .padding()
                 .background(Color(.secondarySystemGroupedBackground))
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-
-            TextField(languageService.text(.profilePseudoPlaceholder), text: $pseudoDraft)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .padding()
-                .background(Color(.secondarySystemGroupedBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-
-            if vm.me?.termsAcceptedAt == nil || vm.me?.moderationRulesAcceptedAt == nil {
-                Toggle(languageService.phrase("J’accepte les règles EULA"), isOn: $acceptsTermsDraft)
-            }
-
-            Text(languageService.phrase("Informations facultatives"))
-                .font(.headline)
-                .frame(maxWidth: .infinity, alignment: .leading)
 
             ProfileSexPicker(selection: $sexDraft)
 
@@ -905,7 +942,7 @@ private struct PublicInformationSettingsScreen: View {
             Section {
                 Button {
                     vm.savePublicSettings(
-                        languageCode: languageService.effectiveLanguage.rawValue,
+                        languageCode: languageService.extraLanguage?.code ?? languageService.effectiveLanguage.rawValue,
                         isLanguagePublic: isLanguagePublic,
                         isLeaderboardPublic: isLeaderboardPublic
                     )
@@ -1153,6 +1190,7 @@ struct SharedPublicUserProfileView: View {
         ScrollView {
             VStack(spacing: 18) {
                 publicProfileAvatar
+                    .opensProfilePhoto(profile.photoUrl, title: "@\(profile.pseudo)")
 
                 VStack(spacing: 8) {
                     Text("@\(profile.pseudo)")
@@ -1425,6 +1463,7 @@ private struct ProfileAvatarView: View {
 
 
 struct GlobalLeaderboardScreen: View {
+    @ObservedObject private var ads = TorpilleAdsManager.shared
     @StateObject private var vm: GlobalLeaderboardViewModel
     @ObservedObject private var languageService: AppLanguageService
     let onBack: (() -> Void)?
@@ -1454,6 +1493,13 @@ struct GlobalLeaderboardScreen: View {
                 )
                 .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
                 .listRowBackground(Color.clear)
+            }
+
+            if ads.canShowAds {
+                Section {
+                    TorpilleBannerAd(label: languageService.phrase("Publicité"))
+                        .listRowBackground(Color.clear)
+                }
             }
 
             filtersSection
@@ -1489,6 +1535,20 @@ struct GlobalLeaderboardScreen: View {
         }
     }
 
+    /// Nombre maximal de filtres affichés directement (filtre « total » compris) ;
+    /// les autres communautés sont accessibles via le menu « Voir plus ».
+    private static let maxVisibleFilters = 5
+
+    private var visibleFilterCommunities: [Community] {
+        let communities = vm.availableCommunities
+        guard communities.count + 1 > Self.maxVisibleFilters else { return communities }
+        return Array(communities.prefix(Self.maxVisibleFilters - 1))
+    }
+
+    private var hiddenFilterCommunities: [Community] {
+        Array(vm.availableCommunities.dropFirst(visibleFilterCommunities.count))
+    }
+
     private var filtersSection: some View {
         Section(languageService.phrase("Filtres")) {
             Button {
@@ -1497,27 +1557,73 @@ struct GlobalLeaderboardScreen: View {
                 CompactActionButton(
                     title: languageService.phrase(!vm.hasActiveCommunityFilter ? "Classement total activé" : "Revenir au classement total"),
                     systemImage: "line.3.horizontal.decrease.circle.fill",
-                    accent: .ocean
+                    accent: .ocean,
+                    isDense: true
                 )
             }
             .buttonStyle(.plain)
+            .listRowInsets(EdgeInsets(top: 3, leading: 16, bottom: 3, trailing: 16))
+            .listRowSeparator(.hidden)
 
             if vm.availableCommunities.isEmpty {
                 Text(languageService.phrase("Rejoins une ou plusieurs communautés pour filtrer le classement."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(vm.availableCommunities, id: \.stableId) { community in
+                ForEach(visibleFilterCommunities, id: \.stableId) { community in
                     Button {
                         vm.toggleCommunity(community.stableId)
                     } label: {
                         CompactActionButton(
                             title: vm.selectedCommunityIds.contains(community.stableId) ? languageService.selectedCommunityLabel(community.name) : community.name,
                             systemImage: vm.selectedCommunityIds.contains(community.stableId) ? "checkmark.circle.fill" : "circle",
-                            accent: vm.selectedCommunityIds.contains(community.stableId) ? .meadow : .slate
+                            accent: vm.selectedCommunityIds.contains(community.stableId) ? .meadow : .slate,
+                            isDense: true
                         )
                     }
                     .buttonStyle(.plain)
+                    .listRowInsets(EdgeInsets(top: 3, leading: 16, bottom: 3, trailing: 16))
+                    .listRowSeparator(.hidden)
+                }
+
+                if !hiddenFilterCommunities.isEmpty {
+                    Menu {
+                        ForEach(hiddenFilterCommunities, id: \.stableId) { community in
+                            Button {
+                                vm.toggleCommunity(community.stableId)
+                            } label: {
+                                if vm.selectedCommunityIds.contains(community.stableId) {
+                                    Label(community.name, systemImage: "checkmark")
+                                } else {
+                                    Text(community.name)
+                                }
+                            }
+                        }
+                    } label: {
+                        let hiddenSelectedCount = hiddenFilterCommunities.filter { vm.selectedCommunityIds.contains($0.stableId) }.count
+                        HStack(spacing: 6) {
+                            Text(languageService.phrase("Voir plus"))
+                                .font(.subheadline.weight(.semibold))
+                            Text("(\(hiddenFilterCommunities.count))")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                            if hiddenSelectedCount > 0 {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(ActionAccent.meadow.tint)
+                            }
+                            Spacer(minLength: 0)
+                            Image(systemName: "chevron.down")
+                                .font(.caption.weight(.bold))
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 36)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(.tertiarySystemFill))
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .listRowInsets(EdgeInsets(top: 3, leading: 16, bottom: 3, trailing: 16))
+                    .listRowSeparator(.hidden)
                 }
             }
         }
@@ -1778,7 +1884,7 @@ struct NotificationCenterScreen: View {
                         .padding(.vertical, 6)
                         .contentShape(Rectangle())
                         .onTapGesture {
-                            notificationService.markAsRead(item.id)
+                            notificationService.openNotification(item)
                         }
                         .swipeActions(edge: .trailing) {
                             Button(role: .destructive) {
@@ -2039,7 +2145,7 @@ private struct PhoneContactsSheet: View {
                     }
                     Section("Retrouver mes contacts") {
                         Picker("Pays des numéros sans indicatif", selection: $model.country) {
-                            ForEach(Locale.isoRegionCodes, id: \.self) { code in
+                            ForEach(Locale.Region.isoRegions.map(\.identifier).filter { $0.count == 2 }.sorted(), id: \.self) { code in
                                 Text(Locale.current.localizedString(forRegionCode: code) ?? code).tag(code)
                             }
                         }

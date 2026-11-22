@@ -49,21 +49,31 @@ struct UserProfile: Codable, Identifiable {
 
     var id: String { uid.isEmpty ? (documentId ?? UUID().uuidString) : uid }
     var communityXPTotal: Int64 { communityXP.values.reduce(0, +) }
-    var effectiveTotalXP: Int64 { communityXP.isEmpty ? xpTotal : communityXPTotal }
+
+    /// XP total = somme des XP de l'utilisateur dans toutes les communautés
+    /// auxquelles il appartient. Les entrées restées dans `communityXP` pour des
+    /// communautés quittées ou supprimées ne sont pas comptées. `xpTotal` ne sert
+    /// que pour les anciens profils qui n'ont pas encore de détail par communauté.
+    var effectiveTotalXP: Int64 {
+        guard !communityXP.isEmpty else { return xpTotal }
+        let memberships = Set(communityIds
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty })
+        guard !memberships.isEmpty else { return communityXPTotal }
+        return memberships.reduce(Int64(0)) { total, communityId in
+            total + (communityXP[communityId] ?? 0)
+        }
+    }
 
     var hasRequiredIdentity: Bool {
         let hasPseudo = !pseudo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let hasLegalName = !firstName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !lastName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let hasAvatar = photoUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
             || profileIcon?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-        return hasLegalName && hasPseudo && hasAvatar && termsAcceptedAt != nil && moderationRulesAcceptedAt != nil
+        return hasPseudo && hasAvatar && termsAcceptedAt != nil && moderationRulesAcceptedAt != nil
     }
 
     var missingRequiredProfileFields: [String] {
         var fields: [String] = []
-        if firstName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { fields.append("prénom") }
-        if lastName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { fields.append("nom") }
         if pseudo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { fields.append("pseudo") }
         if photoUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
            profileIcon?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false { fields.append("avatar") }
@@ -88,6 +98,36 @@ struct Community: Codable, Identifiable {
             return id
         }
         return documentId ?? UUID().uuidString
+    }
+
+    var isDefaultCommunity: Bool { stableId == DefaultCommunity.id }
+
+    /// La communauté par défaut s'affiche avec un nom traduit dans la langue
+    /// choisie par l'utilisateur ; les autres gardent leur nom.
+    func localizedForDisplay() -> Community {
+        guard isDefaultCommunity else { return self }
+        var copy = self
+        copy.name = DefaultCommunity.localizedName()
+        return copy
+    }
+}
+
+/// Communauté publique « Nouveaux utilisateurs », créée par le serveur :
+/// chaque utilisateur y est ajouté à l'inscription, et le code 00000000
+/// permet à n'importe qui de la rejoindre.
+enum DefaultCommunity {
+    static let id = "nouveaux-utilisateurs"
+    static let joinCode = "00000000"
+
+    static func localizedName(languageRawValue: String? = UserDefaults.standard.string(forKey: "torpille.appLanguage")) -> String {
+        switch AppLanguage(rawValue: languageRawValue ?? "") ?? .system {
+        case .english: return "New users"
+        case .spanish: return "Nuevos usuarios"
+        case .german: return "Neue Nutzer"
+        case .italian: return "Nuovi utenti"
+        case .portuguese: return "Novos usuários"
+        case .french, .system: return "Nouveaux utilisateurs"
+        }
     }
 }
 
@@ -182,6 +222,10 @@ struct Message: Codable, Identifiable {
     var reportCount: Int64?
     /// Emoji reactions, one per member: uid -> emoji (see MessageReaction.allowed).
     var reactions: [String: String]? = nil
+    var replyToMessageId: String? = nil
+    /// Renseignés quand l’auteur a supprimé le contenu (type « deleted »).
+    var deletedAt: Timestamp? = nil
+    var deletedByUid: String? = nil
 
     var stableId: String {
         if let id, !id.isEmpty {
@@ -211,6 +255,11 @@ struct Message: Codable, Identifiable {
 
     var isQuarantined: Bool {
         moderationStatus != nil && moderationStatus != "visible"
+    }
+
+    /// Contenu supprimé par son auteur : seule une mention reste dans le fil.
+    var isDeleted: Bool {
+        type == "deleted"
     }
 }
 
@@ -311,6 +360,7 @@ enum ReportReason: String, Codable, CaseIterable, Identifiable {
     case harassment
     case sexualContent
     case violenceThreat
+    case dangerousChallenge
     case hateSpeech
     case spam
     case unwantedContent
@@ -323,6 +373,7 @@ enum ReportReason: String, Codable, CaseIterable, Identifiable {
         case .harassment: return "Harcèlement"
         case .sexualContent: return "Contenu sexuel"
         case .violenceThreat: return "Violence ou menace"
+        case .dangerousChallenge: return "Défi dangereux"
         case .hateSpeech: return "Discours haineux"
         case .spam: return "Spam"
         case .unwantedContent: return "Contenu non désiré"
@@ -381,6 +432,7 @@ struct MapMemberAnnotation: Identifiable, Equatable {
     let photoUrl: String?
     let profileIcon: String?
     let lastTorpilleTimeText: String
+    var locationUpdatedAt: Date? = nil
 }
 
 
@@ -409,6 +461,45 @@ struct CommunityNotificationPreference: Codable, Identifiable {
     var id: String { communityId }
 }
 
+/// One atomic navigation request, retained until authentication and profile setup finish.
+struct NotificationNavigation: Equatable, Identifiable {
+    let id = UUID()
+    let destination: String
+    let communityId: String?
+    let messageId: String?
+    let torpilleId: String?
+
+    init(userInfo: [AnyHashable: Any]) {
+        func identifier(_ key: String) -> String? {
+            guard let value = userInfo[key] as? String else { return nil }
+            let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty, clean.utf8.count <= 1500, !clean.contains("/") else { return nil }
+            return clean
+        }
+        communityId = identifier("communityId")
+        messageId = identifier("messageId")
+        torpilleId = identifier("torpilleId")
+        let requested = userInfo["destination"] as? String
+        // Older pushes used notificationCenter for discussion messages.
+        if communityId != nil && (messageId != nil || torpilleId != nil || requested == "communityDiscussion") {
+            destination = "communityDiscussion"
+        } else if communityId != nil && requested == "communityInfo" {
+            destination = "communityInfo"
+        } else {
+            destination = "notificationCenter"
+        }
+    }
+
+    func messageIdentifier(in messages: [Message]) -> String? {
+        messages.first { message in
+            (messageId != nil && message.stableId == messageId)
+                || (torpilleId != nil && (message.torpilleId == torpilleId || message.stableId == torpilleId))
+        }?.stableId
+    }
+
+    var hasContentTarget: Bool { messageId != nil || torpilleId != nil }
+}
+
 struct AppNotificationItem: Codable, Identifiable, Equatable {
     var id: String
     var communityId: String
@@ -418,6 +509,18 @@ struct AppNotificationItem: Codable, Identifiable, Equatable {
     var createdAt: Date = Date()
     var isRead: Bool = false
     var deepLink: String = "notificationCenter"
+    var messageId: String? = nil
+    var torpilleId: String? = nil
+
+    var navigationPayload: [AnyHashable: Any] {
+        var payload: [AnyHashable: Any] = ["destination": deepLink, "communityId": communityId]
+        // Preserve links for notifications persisted by earlier app versions.
+        if let messageId { payload["messageId"] = messageId }
+        else if id.hasPrefix("message_") { payload["messageId"] = String(id.dropFirst("message_".count)) }
+        if let torpilleId { payload["torpilleId"] = torpilleId }
+        else if id.hasPrefix("torpille_") { payload["torpilleId"] = String(id.dropFirst("torpille_".count)) }
+        return payload
+    }
 }
 
 struct PublicFriend: Codable, Identifiable {
@@ -537,5 +640,15 @@ struct RankingSchedule: Codable, Equatable {
         ["fullTime": fullTime, "timeZone": timeZone,
          "weekly": weekly.map { ["day": $0.day, "startMinute": $0.startMinute, "endMinute": $0.endMinute] },
          "dates": dates.map { ["startMs": $0.startMs, "endMs": $0.endMs] }]
+    }
+}
+
+extension Member {
+    /// XP de la communauté décroissante ; à égalité, ordre alphabétique du pseudo.
+    static func sortedByCommunityXP(_ members: [Member]) -> [Member] {
+        members.sorted { lhs, rhs in
+            if lhs.xpInCommunity != rhs.xpInCommunity { return lhs.xpInCommunity > rhs.xpInCommunity }
+            return lhs.pseudo.localizedCaseInsensitiveCompare(rhs.pseudo) == .orderedAscending
+        }
     }
 }

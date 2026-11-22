@@ -13,6 +13,43 @@ import Foundation
 import FirebaseFirestore
 import SwiftUI
 
+/// Journaux de diagnostic : actifs uniquement en Debug.
+/// Cette fonction masque `Swift.print` dans tout le module, si bien qu'aucun
+/// identifiant ni donnée de compte n'est écrit dans les journaux d'une build Release.
+@inline(__always)
+func print(_ items: Any..., separator: String = " ", terminator: String = "\n") {
+    #if DEBUG
+    let line = items.map { String(describing: $0) }.joined(separator: separator)
+    Swift.print(line, terminator: terminator)
+    #endif
+}
+
+/// Retours haptiques des moments clés (torpille envoyée, réponse réussie).
+@MainActor
+enum Haptics {
+    static func success() { UINotificationFeedbackGenerator().notificationOccurred(.success) }
+    static func impact() { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
+}
+
+/// Demande une note App Store après la 3e réponse réussie, puis au plus tous les 120 jours.
+/// iOS applique en plus sa propre limite (3 affichages par an).
+enum ReviewPrompt {
+    private static let countKey = "reviewPrompt.successfulResponses"
+    private static let lastAskKey = "reviewPrompt.lastAsk"
+
+    static func shouldAskAfterSuccessfulResponse(defaults: UserDefaults = .standard, now: Date = Date()) -> Bool {
+        let count = defaults.integer(forKey: countKey) + 1
+        defaults.set(count, forKey: countKey)
+        guard count >= 3 else { return false }
+        if let last = defaults.object(forKey: lastAskKey) as? Date,
+           now.timeIntervalSince(last) < 120 * 24 * 3600 {
+            return false
+        }
+        defaults.set(now, forKey: lastAskKey)
+        return true
+    }
+}
+
 enum AppExternalLinks {
     static func privacyPolicy(language: AppLanguage) -> URL {
         var components = URLComponents(string: "https://torpille-38783.web.app/privacy.html")!
@@ -20,6 +57,7 @@ enum AppExternalLinks {
         return components.url!
     }
     static let support = URL(string: "https://torpille-38783.web.app/support.html")!
+    static let legalNotice = URL(string: "https://torpille-38783.web.app/mentions-legales.html")!
 }
 
 extension String {

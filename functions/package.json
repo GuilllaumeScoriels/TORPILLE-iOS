@@ -7,7 +7,8 @@
   "main": "index.js",
   "scripts": {
     "cleanup:profile-images": "node scripts/cleanup-profile-images.js",
-    "cleanup:duplicate-users": "node scripts/cleanup-duplicate-users.js"
+    "cleanup:duplicate-users": "node scripts/cleanup-duplicate-users.js",
+    "seed:default-community": "node scripts/seed-default-community.js"
   },
   "dependencies": {
     "firebase-admin": "^12.1.1",

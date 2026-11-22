@@ -293,3 +293,350 @@ struct ProfileSexPicker: View {
         .pickerStyle(.menu)
     }
 }
+
+// MARK: - Photo de profil en grand (comme sur Instagram)
+
+/// Charge la photo de profil en haute définition pour l'affichage plein écran.
+/// Le pipeline des avatars réduit les images à 320 px : trop peu pour un zoom.
+private actor ProfilePhotoFullImageLoader {
+    static let shared = ProfilePhotoFullImageLoader()
+    private let cache = NSCache<NSString, UIImage>()
+
+    func image(for url: URL) async -> UIImage? {
+        let key = url.absoluteString as NSString
+        if let cached = cache.object(forKey: key) { return cached }
+        var request = URLRequest(url: url)
+        request.cachePolicy = .returnCacheDataElseLoad
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              ((response as? HTTPURLResponse)?.statusCode ?? 200) < 400,
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 2048,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        let image = UIImage(cgImage: cgImage)
+        cache.setObject(image, forKey: key)
+        return image
+    }
+}
+
+/// Plein écran : la photo s'affiche en grand cercle ; pincer pour zoomer,
+/// double-toucher pour zoomer ou revenir, glisser vers le bas ou toucher le fond pour fermer.
+struct ProfilePhotoFullScreenView: View {
+    let photoURL: String
+    var title: String? = nil
+    @Environment(\.dismiss) private var dismiss
+    @State private var image: UIImage?
+    @State private var previewImage: UIImage?
+    @State private var didFinishLoading = false
+    @State private var scale: CGFloat = 1
+    @State private var lastScale: CGFloat = 1
+    @State private var offset: CGSize = .zero
+    @State private var lastOffset: CGSize = .zero
+    @State private var dismissDrag: CGFloat = 0
+
+    private let maxScale: CGFloat = 5
+
+    var body: some View {
+        GeometryReader { proxy in
+            let side = max(min(proxy.size.width, proxy.size.height) - 32, 120)
+            ZStack {
+                Color.black
+                    .opacity(backgroundOpacity)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture { dismiss() }
+
+                photo
+                    .frame(width: side, height: side)
+                    .clipShape(Circle())
+                    .scaleEffect(scale)
+                    .offset(x: offset.width, y: offset.height + dismissDrag)
+                    .gesture(zoomGesture.simultaneously(with: dragGesture))
+                    .onTapGesture(count: 2) { toggleZoom() }
+                    .accessibilityLabel(title.map { "Photo de profil de \($0)" } ?? "Photo de profil")
+                    .accessibilityAddTraits(.isImage)
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height)
+            .overlay(alignment: .topTrailing) {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 44, height: 44)
+                        .background(.ultraThinMaterial, in: Circle())
+                }
+                .accessibilityLabel("Fermer")
+                .padding(.top, 8)
+                .padding(.trailing, 16)
+            }
+            .overlay(alignment: .top) {
+                if let title, !title.isEmpty {
+                    Text(title)
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .padding(.top, 18)
+                        .padding(.horizontal, 72)
+                }
+            }
+        }
+        .background(Color.clear)
+        .task(id: photoURL) {
+            guard let url = URL(string: photoURL) else {
+                didFinishLoading = true
+                return
+            }
+            // Affiche d'abord la miniature déjà en cache, puis la version nette.
+            previewImage = await ProfileAvatarImagePipeline.shared.image(for: url)
+            image = await ProfilePhotoFullImageLoader.shared.image(for: url)
+            didFinishLoading = true
+        }
+    }
+
+    @ViewBuilder
+    private var photo: some View {
+        if let shown = image ?? previewImage {
+            Image(uiImage: shown)
+                .resizable()
+                .scaledToFill()
+        } else if didFinishLoading {
+            ZStack {
+                Circle().fill(Color.white.opacity(0.12))
+                Image(systemName: "person.crop.circle.fill")
+                    .resizable()
+                    .scaledToFit()
+                    .padding(40)
+                    .foregroundStyle(.white.opacity(0.7))
+            }
+        } else {
+            ZStack {
+                Circle().fill(Color.white.opacity(0.08))
+                ProgressView().tint(.white)
+            }
+        }
+    }
+
+    private var backgroundOpacity: Double {
+        let fade = min(abs(dismissDrag) / 400, 0.6)
+        return 0.92 - fade
+    }
+
+    private var zoomGesture: some Gesture {
+        MagnifyGesture()
+            .onChanged { value in
+                scale = min(max(lastScale * value.magnification, 1), maxScale)
+            }
+            .onEnded { _ in
+                lastScale = scale
+                if scale <= 1.01 { resetZoom(animated: true) }
+            }
+    }
+
+    private var dragGesture: some Gesture {
+        DragGesture(minimumDistance: 4)
+            .onChanged { value in
+                if scale > 1.01 {
+                    offset = CGSize(width: lastOffset.width + value.translation.width,
+                                    height: lastOffset.height + value.translation.height)
+                } else {
+                    dismissDrag = value.translation.height
+                }
+            }
+            .onEnded { value in
+                if scale > 1.01 {
+                    lastOffset = offset
+                } else if abs(value.translation.height) > 120 || abs(value.predictedEndTranslation.height) > 260 {
+                    dismiss()
+                } else {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { dismissDrag = 0 }
+                }
+            }
+    }
+
+    private func toggleZoom() {
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+            if scale > 1.01 {
+                resetZoom(animated: false)
+            } else {
+                scale = 2.5
+                lastScale = 2.5
+            }
+        }
+    }
+
+    private func resetZoom(animated: Bool) {
+        let apply = {
+            scale = 1
+            lastScale = 1
+            offset = .zero
+            lastOffset = .zero
+        }
+        if animated {
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { apply() }
+        } else {
+            apply()
+        }
+    }
+}
+
+private struct ProfilePhotoViewerItem: Identifiable {
+    let id = UUID()
+    let photoURL: String
+    let title: String?
+}
+
+extension View {
+    /// Rend un avatar touchable : s'il y a une vraie photo, elle s'ouvre en grand.
+    /// Sans photo (emoji ou icône par défaut), l'avatar reste inchangé.
+    func opensProfilePhoto(_ photoURL: String?, title: String? = nil) -> some View {
+        modifier(OpensProfilePhotoModifier(photoURL: photoURL, title: title))
+    }
+}
+
+private struct OpensProfilePhotoModifier: ViewModifier {
+    let photoURL: String?
+    let title: String?
+    @State private var item: ProfilePhotoViewerItem?
+
+    private var cleanURL: String? {
+        guard let value = photoURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !value.isEmpty, URL(string: value) != nil else { return nil }
+        return value
+    }
+
+    func body(content: Content) -> some View {
+        if let cleanURL {
+            content
+                .contentShape(Circle())
+                .onTapGesture {
+                    item = ProfilePhotoViewerItem(photoURL: cleanURL, title: title)
+                }
+                .accessibilityAddTraits(.isButton)
+                .accessibilityHint("Affiche la photo de profil en grand")
+                .fullScreenCover(item: $item) { item in
+                    ProfilePhotoFullScreenView(photoURL: item.photoURL, title: item.title)
+                        .presentationBackground(.clear)
+                }
+        } else {
+            content
+        }
+    }
+}
+
+/// Affiche la photo de profil en grand, en plein écran (fond noir, pincer
+/// pour zoomer, toucher ou glisser vers le bas pour fermer).
+struct ProfilePhotoDataFullScreenView: View {
+    let imageData: Data?
+    let photoURL: String?
+    @Environment(\.dismiss) private var dismiss
+    @State private var image: UIImage?
+    @State private var didFail = false
+    @State private var scale: CGFloat = 1
+    @State private var lastScale: CGFloat = 1
+    @State private var dragOffset: CGSize = .zero
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .scaleEffect(scale)
+                    .offset(y: scale > 1 ? 0 : dragOffset.height)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .gesture(
+                        MagnifyGesture()
+                            .onChanged { value in scale = min(max(lastScale * value.magnification, 1), 4) }
+                            .onEnded { _ in lastScale = scale }
+                    )
+                    .simultaneousGesture(
+                        DragGesture()
+                            .onChanged { value in if scale <= 1 { dragOffset = value.translation } }
+                            .onEnded { value in
+                                if scale <= 1 && value.translation.height > 120 { dismiss() }
+                                else { withAnimation(.spring()) { dragOffset = .zero } }
+                            }
+                    )
+                    .onTapGesture(count: 2) {
+                        withAnimation(.spring()) {
+                            scale = scale > 1 ? 1 : 2
+                            lastScale = scale
+                        }
+                    }
+                    .accessibilityLabel(Text("Photo de profil"))
+            } else if didFail {
+                Image(systemName: "person.crop.circle.fill")
+                    .font(.system(size: 120))
+                    .foregroundStyle(.white.opacity(0.6))
+            } else {
+                ProgressView().tint(.white)
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 40, height: 40)
+                    .background(.white.opacity(0.18))
+                    .clipShape(Circle())
+            }
+            .padding()
+            .accessibilityLabel(Text("Fermer"))
+        }
+        .statusBarHidden()
+        .task { await loadImage() }
+    }
+
+    private func loadImage() async {
+        if let imageData, let local = UIImage(data: imageData) {
+            image = local
+            return
+        }
+        guard let photoURL, !photoURL.isEmpty, let url = URL(string: photoURL) else {
+            didFail = true
+            return
+        }
+        var request = URLRequest(url: url)
+        request.cachePolicy = .returnCacheDataElseLoad
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              ((response as? HTTPURLResponse)?.statusCode ?? 200) < 400,
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            didFail = true
+            return
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 2048,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+            image = UIImage(cgImage: cgImage)
+        } else {
+            didFail = true
+        }
+    }
+}
+
+extension ProfilePhotoFullScreenView {
+    /// Vrai si une photo (locale ou distante) peut être affichée en grand.
+    static func hasPhoto(imageData: Data?, photoURL: String?) -> Bool {
+        if let imageData, UIImage(data: imageData) != nil { return true }
+        return photoURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+}

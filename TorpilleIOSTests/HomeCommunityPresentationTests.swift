@@ -1,5 +1,6 @@
 import XCTest
 import FirebaseAuth
+import FirebaseFirestore
 @testable import TorpilleIOS
 
 final class HomeCommunityPresentationTests: XCTestCase {
@@ -10,7 +11,10 @@ final class HomeCommunityPresentationTests: XCTestCase {
         XCTAssertTrue(MapViewModel.isCheckInVisible(checkIn, at: checkIn.addingTimeInterval(1799)))
         XCTAssertFalse(MapViewModel.isCheckInVisible(checkIn, at: checkIn.addingTimeInterval(1800)))
         XCTAssertFalse(MapViewModel.isCheckInVisible(checkIn, at: checkIn.addingTimeInterval(3600)))
-        XCTAssertFalse(MapViewModel.isCheckInVisible(checkIn, at: checkIn.addingTimeInterval(-1)))
+        // Petit décalage d'horloge entre appareils toléré, dates très futures rejetées.
+        XCTAssertTrue(MapViewModel.isCheckInVisible(checkIn, at: checkIn.addingTimeInterval(-1)))
+        XCTAssertTrue(MapViewModel.isCheckInVisible(checkIn, at: checkIn.addingTimeInterval(-299)))
+        XCTAssertFalse(MapViewModel.isCheckInVisible(checkIn, at: checkIn.addingTimeInterval(-301)))
     }
 
     func testNormalizedCommunityIdsRemoveBlanksAndDuplicatesWhilePreservingOrder() {
@@ -268,5 +272,104 @@ final class FirebaseLaunchRegressionTests: XCTestCase {
         XCTAssertNil(message.reaction(of: nil))
         XCTAssertNil(message.reaction(of: ""))
         XCTAssertTrue(Message(documentId: nil).reactionSummary.isEmpty)
+    }
+}
+
+
+final class LeaderboardTests: XCTestCase {
+    private func player(_ uid: String, _ pseudo: String, xp: [String: Int64], legacyXP: Int64 = 0, isPublic: Bool = true) -> UserProfile {
+        var profile = UserProfile(documentId: uid, uid: uid, email: nil, pseudo: pseudo, pseudoKey: pseudo.lowercased(),
+                                  photoUrl: nil, profileIcon: nil, communityIds: Array(xp.keys), pinnedCommunityIds: [],
+                                  communityXP: xp, xpTotal: legacyXP, fcmToken: nil, updatedAt: nil)
+        profile.isLeaderboardPublic = isPublic
+        return profile
+    }
+
+    func testGlobalRankingSortsByTotalXPThenPseudo() {
+        let ranked = GlobalLeaderboardViewModel.rankedPlayers([
+            player("a", "Zoé", xp: ["c1": 10, "c2": 30]),
+            player("b", "Bob", xp: ["c1": 50]),
+            player("c", "alice", xp: ["c2": 40]),
+            player("d", "Marc", xp: [:], legacyXP: 45),
+        ], selectedCommunityIds: [], currentUserId: nil)
+        XCTAssertEqual(ranked.map(\.uid), ["b", "d", "c", "a"])
+    }
+
+    func testCommunityFilterUsesOnlySelectedCommunityXP() {
+        let ranked = GlobalLeaderboardViewModel.rankedPlayers([
+            player("a", "Ana", xp: ["c1": 5, "c2": 100]),
+            player("b", "Ben", xp: ["c1": 20]),
+            player("c", "Cléo", xp: ["c3": 500]),
+        ], selectedCommunityIds: ["c1"], currentUserId: nil)
+        XCTAssertEqual(ranked.map(\.uid), ["b", "a"])
+    }
+
+    func testProfilesWithoutPseudoAreHidden() {
+        let ranked = GlobalLeaderboardViewModel.rankedPlayers([
+            player("a", "  ", xp: ["c1": 999]),
+            player("b", "Ben", xp: ["c1": 1]),
+        ], selectedCommunityIds: [], currentUserId: nil)
+        XCTAssertEqual(ranked.map(\.uid), ["b"])
+    }
+
+    func testPrivatePlayersAreHiddenExceptCurrentUser() {
+        let profiles = [
+            player("me", "Moi", xp: ["c1": 10], isPublic: false),
+            player("x", "Xavier", xp: ["c1": 99], isPublic: false),
+            player("y", "Yann", xp: ["c1": 5]),
+        ]
+        let ranked = GlobalLeaderboardViewModel.rankedPlayers(profiles, selectedCommunityIds: [], currentUserId: "me")
+        XCTAssertEqual(ranked.map(\.uid), ["me", "y"])
+    }
+
+    func testTotalXPIgnoresCommunitiesTheUserLeft() {
+        var profile = player("a", "Ana", xp: ["c1": 10, "c2": 5, "old": 50])
+        profile.communityIds = ["c1", "c2"]
+        XCTAssertEqual(profile.effectiveTotalXP, 15)
+    }
+
+    func testLiveCommunityXPOverridesStoredProfileXP() {
+        var profile = player("a", "Ana", xp: ["c1": 10])
+        profile.communityIds = ["c1"]
+        let updated = GlobalLeaderboardViewModel.applyingLiveXP(["c1": ["a": 30], "c2": ["a": 7]], to: [profile])
+        XCTAssertEqual(updated.first?.effectiveTotalXP, 37)
+    }
+
+    func testEqualXPOrderIsStable() {
+        let ranked = GlobalLeaderboardViewModel.rankedPlayers([
+            player("b2", "Same", xp: ["c1": 10]),
+            player("b1", "Same", xp: ["c1": 10]),
+        ], selectedCommunityIds: [], currentUserId: nil)
+        XCTAssertEqual(ranked.map(\.uid), ["b1", "b2"])
+    }
+
+    func testPseudoAloneCompletesProfileWithoutLegalName() {
+        var profile = UserProfile()
+        profile.pseudo = "Torpilleur"
+        profile.profileIcon = "🎯"
+        profile.termsAcceptedAt = Timestamp(date: Date())
+        profile.moderationRulesAcceptedAt = Timestamp(date: Date())
+        XCTAssertTrue(profile.hasRequiredIdentity, "Prénom et nom sont désormais facultatifs")
+        XCTAssertTrue(profile.missingRequiredProfileFields.isEmpty)
+        profile.pseudo = ""
+        XCTAssertFalse(profile.hasRequiredIdentity)
+    }
+
+    func testTorpilleRecipientsAreRankedByCommunityXP() {
+        func m(_ pseudo: String, _ xp: Int64) -> Member { var x = Member(); x.uid = pseudo; x.pseudo = pseudo; x.xpInCommunity = xp; return x }
+        let sorted = Member.sortedByCommunityXP([m("alice", 5), m("Zoé", 40), m("bob", 40), m("chris", 0)])
+        XCTAssertEqual(sorted.map(\.pseudo), ["bob", "Zoé", "alice", "chris"])
+    }
+
+    func testAllCountryLanguagesAreAvailableAndSortedInEnglish() {
+        XCTAssertEqual(ExtraTranslations.loadedLanguageCount, ExtraLanguage.allCases.count)
+        let menu = LanguageChoice.menuOrder
+        XCTAssertEqual(menu.first, .base(.system))
+        let names = menu.dropFirst().map(\.englishName)
+        XCTAssertEqual(names, names.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending })
+        XCTAssertEqual(menu.count, 1 + 6 + ExtraLanguage.allCases.count)
+        XCTAssertEqual(ExtraTranslations.text(.home, in: .pl), "Start")
+        XCTAssertNotNil(ExtraTranslations.phrase("Annuler", in: .uk))
+        XCTAssertNil(ExtraTranslations.phrase("Texte inexistant", in: .uk))
     }
 }

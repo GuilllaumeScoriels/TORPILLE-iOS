@@ -1,6 +1,60 @@
 import SwiftUI
 import UIKit
 
+struct VerifyEmailScreen: View {
+    @StateObject private var vm: AuthViewModel
+    @ObservedObject private var languageService: AppLanguageService
+    let repository: AuthRepository
+    let onVerified: () async throws -> Void
+    let onSignedOut: () -> Void
+
+    init(env: AppEnvironment, onVerified: @escaping () async throws -> Void, onSignedOut: @escaping () -> Void) {
+        repository = env.authRepository
+        self.onVerified = onVerified
+        self.onSignedOut = onSignedOut
+        _languageService = ObservedObject(wrappedValue: env.languageService)
+        _vm = StateObject(wrappedValue: AuthViewModel(authRepository: env.authRepository, languageService: env.languageService))
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                if let message = vm.error ?? vm.infoMessage {
+                    Text(languageService.localizedRuntimeMessage(message))
+                        .padding()
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                        .accessibilityIdentifier("auth.verificationNotice")
+                }
+                Text(languageService.phrase("Vérifie ton adresse e-mail"))
+                    .font(.largeTitle.bold())
+                    .accessibilityAddTraits(.isHeader)
+                Text(languageService.phrase("Ouvre le lien envoyé par e-mail, puis reviens ici."))
+                Text(repository.currentEmail)
+                    .textSelection(.enabled)
+                    .foregroundStyle(.secondary)
+                Button(languageService.phrase("J’ai vérifié mon e-mail")) {
+                    vm.checkEmailVerification(refreshToken: {
+                        try await repository.refreshIDToken()
+                    }, onVerified: onVerified)
+                }
+                .buttonStyle(.borderedProminent)
+                Button(languageService.phrase("Renvoyer le lien")) {
+                    vm.resendVerificationEmail()
+                }
+                Button(languageService.phrase("Changer de compte")) {
+                    vm.changeAccount(onSignedOut: onSignedOut)
+                }
+                if vm.isLoading { ProgressView() }
+            }
+            .disabled(vm.isLoading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(24)
+        }
+        .navigationTitle("Torpille")
+    }
+}
+
 struct AuthScreen: View {
     @StateObject private var vm: AuthViewModel
     private enum AuthPage: String, Identifiable, Hashable {
@@ -21,11 +75,14 @@ struct AuthScreen: View {
     @FocusState private var focusedField: Field?
     @ObservedObject private var languageService: AppLanguageService
     let onSignedIn: () async throws -> Void
-    let onSignedUp: () -> Void
+    let onSignedUp: () async throws -> Void
+    /// Vrai quand l'app a été ouverte depuis un lien d'invitation (join?cid=…).
+    let hasPendingInvitation: Bool
 
-    init(onSignedIn: @escaping () async throws -> Void, onSignedUp: @escaping () -> Void, env: AppEnvironment) {
+    init(onSignedIn: @escaping () async throws -> Void, onSignedUp: @escaping () async throws -> Void, hasPendingInvitation: Bool = false, env: AppEnvironment) {
         self.onSignedIn = onSignedIn
         self.onSignedUp = onSignedUp
+        self.hasPendingInvitation = hasPendingInvitation
         _languageService = ObservedObject(wrappedValue: env.languageService)
         _vm = StateObject(wrappedValue: AuthViewModel(authRepository: env.authRepository, languageService: env.languageService))
     }
@@ -48,6 +105,7 @@ struct AuthScreen: View {
         .sheet(item: $presentedLegalDocument) { document in
             LegalDocumentSheet(document: document, languageService: languageService) {
                 legalAcceptance.acceptsEULA = true
+                legalAcceptance.acceptsPrivacyPolicy = true
                 presentedLegalDocument = nil
             }
             .presentationDetents([.large])
@@ -65,45 +123,35 @@ struct AuthScreen: View {
                     .clipShape(RoundedRectangle(cornerRadius: 20))
                 Text(languageService.phrase("Avant de rejoindre Torpille"))
                     .font(.largeTitle.bold())
-                Text(languageService.phrase("Lis et accepte les règles EULA et la politique de confidentialité pour accéder à la connexion ou à la création de compte."))
+                Text(languageService.phrase("Accepte en une fois les règles EULA et la politique de confidentialité pour accéder à la connexion ou à la création de compte."))
                     .foregroundStyle(.secondary)
-                Picker(languageService.text(.appLanguage), selection: $languageService.language) {
-                    ForEach(AppLanguage.allCases) { language in
-                        Text(language.nativeLabel).tag(language)
+                Picker(languageService.text(.appLanguage), selection: $languageService.choice) {
+                    ForEach(LanguageChoice.menuOrder) { choice in
+                        Text(choice.menuLabel).tag(choice)
                     }
                 }
 
                 VStack(alignment: .leading, spacing: 14) {
-                    authLegalDocumentButton(document: .eula, isAccepted: legalAcceptance.acceptsEULA)
-                    Toggle(languageService.phrase("J’accepte les règles EULA"), isOn: Binding(
-                        get: { legalAcceptance.acceptsEULA },
-                        set: { wantsToAccept in
-                            if wantsToAccept {
-                                // Acceptance is confirmed at the bottom of the document.
-                                presentedLegalDocument = .eula
-                            } else {
-                                legalAcceptance.acceptsEULA = false
-                            }
-                        }
-                    ))
-                }
-                .padding(18)
-                .background(Color(.secondarySystemGroupedBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 20))
-
-                VStack(alignment: .leading, spacing: 14) {
+                    // Lecture facultative : l'acceptation se fait en une seule fois ci-dessous.
+                    Button { presentedLegalDocument = .eula } label: {
+                        Label(languageService.phrase("Lire les règles EULA"), systemImage: "doc.text")
+                    }
                     Link(destination: AppExternalLinks.privacyPolicy(language: languageService.effectiveLanguage)) {
                         Label(languageService.phrase("Lire la politique de confidentialité"), systemImage: "arrow.up.right.square")
                     }
-                    Toggle(languageService.phrase("J’accepte la politique de confidentialité"), isOn: $legalAcceptance.acceptsPrivacyPolicy)
+                    Toggle(languageService.phrase("J’accepte les règles EULA et la politique de confidentialité"), isOn: Binding(
+                        get: { legalAcceptance.canContinue },
+                        set: { accepted in
+                            legalAcceptance.acceptsEULA = accepted
+                            legalAcceptance.acceptsPrivacyPolicy = accepted
+                        }
+                    ))
+                    .accessibilityIdentifier("legal.acceptAll")
                 }
                 .padding(18)
                 .background(Color(.secondarySystemGroupedBackground))
                 .clipShape(RoundedRectangle(cornerRadius: 20))
 
-                Text(languageService.phrase("Les deux acceptations sont obligatoires pour continuer."))
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
                 Button {
                     if completingSignIn {
                         guard DeviceLegalAcceptance.recordForAccount(legalAcceptance, uid: vm.currentUID) else { return }
@@ -142,6 +190,26 @@ struct AuthScreen: View {
         .background(Color(.systemBackground))
     }
 
+    private var invitationBanner: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "envelope.badge.fill")
+                .font(.title2)
+                .foregroundStyle(.tint)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(languageService.phrase("Tu as été invité à rejoindre une communauté."))
+                    .font(.headline)
+                Text(languageService.phrase("Connecte-toi ou crée ton compte : tu la rejoindras automatiquement."))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding()
+        .background(.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .accessibilityElement(children: .combine)
+    }
+
     private var choicePage: some View {
         ScrollView {
             VStack(spacing: 28) {
@@ -158,6 +226,10 @@ struct AuthScreen: View {
                 }
                 .padding(.top, 24)
 
+                if hasPendingInvitation {
+                    invitationBanner
+                }
+
                 VStack(spacing: 12) {
                     choiceButton(.signIn, title: languageService.text(.authSignIn),
                                  systemImage: "person.crop.circle.badge.checkmark", illustration: "lock.shield.fill", accent: .meadow)
@@ -168,9 +240,9 @@ struct AuthScreen: View {
                 }
 
                 VStack(spacing: 12) {
-                    Picker(languageService.text(.appLanguage), selection: $languageService.language) {
-                        ForEach(AppLanguage.allCases) { language in
-                            Text(language.nativeLabel).tag(language)
+                    Picker(languageService.text(.appLanguage), selection: $languageService.choice) {
+                        ForEach(LanguageChoice.menuOrder) { choice in
+                            Text(choice.menuLabel).tag(choice)
                         }
                     }
                     Button(languageService.phrase("Revoir mes acceptations")) {
@@ -183,6 +255,9 @@ struct AuthScreen: View {
                         }
                         Link(destination: AppExternalLinks.support) {
                             Text(languageService.phrase("Support et contact"))
+                        }
+                        Link(destination: AppExternalLinks.legalNotice) {
+                            Text(languageService.phrase("Mentions légales"))
                         }
                     }
                 }
@@ -233,7 +308,9 @@ struct AuthScreen: View {
                         TextField(languageService.text(.authEmailPlaceholder), text: $vm.email)
                             .textInputAutocapitalization(.never)
                             .keyboardType(.emailAddress)
-                            .textContentType(.emailAddress)
+                            // « username » : iOS associe ce compte au mot de passe (y compris
+                            // le mot de passe robuste proposé) et l’enregistre dans Mots de passe.
+                            .textContentType(.username)
                             .autocorrectionDisabled()
                             .submitLabel(page == .forgotPassword ? .send : .next)
                             .focused($focusedField, equals: .email)
@@ -282,6 +359,13 @@ struct AuthScreen: View {
                             .onSubmit { performPrimary(page) }
                             .accessibilityIdentifier("auth.passwordConfirmation")
                         }
+                    }
+
+                    if page == .signUp {
+                        // Simple déclaration, demandée une seule fois à l’inscription.
+                        Toggle(languageService.phrase("Je confirme avoir 18 ans ou plus"), isOn: $vm.confirmsAdult)
+                            .font(.subheadline)
+                            .accessibilityIdentifier("auth.confirmsAdult")
                     }
 
                     Button {
@@ -510,6 +594,9 @@ private enum LegalDocument: String, Identifiable {
             "Torpille may remove content, restrict features, suspend or close an account that violates these EULA rules, the law or another person's rights. You may stop using the service and request account deletion in the app settings.",
             "Torpille does not allow objectionable content or abusive behavior. Explicit sexual content, child exploitation, harassment, threats, hate speech, violence, impersonation, spam and unlawful use are prohibited.",
             "You must respect other users. Do not intimidate, target or humiliate anyone, publish private information without permission, or encourage dangerous behavior.",
+            "Torpilles and dares must stay safe. Do not send or take on a dare that endangers anyone's health or safety, pushes someone to break the law, drink excessively or take illegal drugs, or humiliates a person. Report any such dare with the “Dangerous dare” reason.",
+            "Torpille is for people aged 18 and over. By creating an account, you confirm that you are at least 18.",
+            "When content is removed or an account is suspended, Torpille emails the person concerned with the reason. They can appeal the decision by replying to that email or writing to torpille.app@gmail.com.",
             "You can report content or accounts and immediately block a user. Reports are reviewed promptly; affected content may be filtered, hidden, quarantined or removed.",
             "Users who break these rules may have content removed and accounts suspended or permanently banned. Torpille applies this policy without exception to objectionable content and abusive users."
         ]
@@ -520,6 +607,9 @@ private enum LegalDocument: String, Identifiable {
             "Torpille puede retirar contenido, limitar funciones, suspender o cerrar una cuenta que infrinja este acuerdo, las reglas, la ley o los derechos de terceros. Puedes dejar el servicio y solicitar la eliminación de tu cuenta en los ajustes.",
             "Torpille no permite contenido objetable ni conductas abusivas. Se prohíben el contenido sexual explícito, la explotación infantil, el acoso, las amenazas, el odio, la violencia, la suplantación, el spam y el uso ilegal.",
             "Debes respetar a los demás usuarios. No intimides, ataques ni humilles a nadie, no publiques información privada sin permiso ni fomentes conductas peligrosas.",
+            "Las torpilles y los retos deben ser seguros. Está prohibido lanzar o aceptar un reto que ponga en peligro la salud o la seguridad de alguien, que incite a infringir la ley, a beber alcohol en exceso o a consumir sustancias ilegales, o que humille a una persona. Denuncia cualquier reto así con el motivo «Reto peligroso».",
+            "Torpille está reservada a personas de 18 años o más. Al crear una cuenta, confirmas que tienes al menos 18 años.",
+            "Cuando se retira un contenido o se suspende una cuenta, Torpille indica el motivo por correo electrónico a la persona afectada. Puede impugnar la decisión respondiendo a ese correo o escribiendo a torpille.app@gmail.com.",
             "Puedes denunciar contenido o cuentas y bloquear inmediatamente a un usuario. Las denuncias se revisan rápidamente y el contenido puede filtrarse, ocultarse, ponerse en cuarentena o eliminarse.",
             "Quienes incumplan estas reglas pueden perder su contenido y ver su cuenta suspendida o expulsada permanentemente."
         ]
@@ -530,6 +620,9 @@ private enum LegalDocument: String, Identifiable {
             "Torpille kann Inhalte entfernen, Funktionen einschränken und Konten sperren oder schließen, wenn diese EULA-Regeln, Gesetze oder Rechte Dritter verletzt werden.",
             "Torpille erlaubt keine anstößigen Inhalte oder missbräuchliches Verhalten. Explizit sexuelle Inhalte, Ausbeutung Minderjähriger, Belästigung, Drohungen, Hassrede, Gewalt, Identitätsmissbrauch, Spam und rechtswidrige Nutzung sind verboten.",
             "Respektiere andere Nutzer. Niemand darf eingeschüchtert, gezielt angegriffen oder gedemütigt werden. Private Informationen dürfen nicht ohne Erlaubnis veröffentlicht und gefährliches Verhalten nicht gefördert werden.",
+            "Torpilles und Mutproben müssen ungefährlich bleiben. Verboten sind Mutproben, die die Gesundheit oder Sicherheit anderer gefährden, zu Gesetzesverstößen, übermäßigem Alkoholkonsum oder dem Konsum illegaler Drogen verleiten oder eine Person demütigen. Melde solche Mutproben mit dem Grund „Gefährliche Mutprobe“.",
+            "Torpille ist Personen ab 18 Jahren vorbehalten. Mit der Erstellung eines Kontos bestätigst du, dass du mindestens 18 Jahre alt bist.",
+            "Wird ein Inhalt entfernt oder ein Konto gesperrt, teilt Torpille der betroffenen Person den Grund per E-Mail mit. Sie kann die Entscheidung anfechten, indem sie auf diese E-Mail antwortet oder an torpille.app@gmail.com schreibt.",
             "Du kannst Inhalte oder Konten melden und Nutzer sofort blockieren. Meldungen werden zeitnah geprüft; Inhalte können gefiltert, verborgen, isoliert oder entfernt werden.",
             "Bei Regelverstößen können Inhalte entfernt und Konten vorübergehend oder dauerhaft gesperrt werden."
         ]
@@ -540,6 +633,9 @@ private enum LegalDocument: String, Identifiable {
             "Torpille può rimuovere contenuti, limitare funzioni, sospendere o chiudere account che violano questo accordo, le regole, la legge o i diritti altrui.",
             "Torpille non consente contenuti discutibili o comportamenti abusivi. Sono vietati contenuti sessuali espliciti, sfruttamento di minori, molestie, minacce, odio, violenza, furto d'identità, spam e usi illegali.",
             "Devi rispettare gli altri utenti. Non intimidire, prendere di mira o umiliare nessuno, non pubblicare informazioni private senza permesso e non incoraggiare comportamenti pericolosi.",
+            "Le torpilles e le sfide devono restare sicure. È vietato lanciare o accettare una sfida che metta in pericolo la salute o la sicurezza di qualcuno, che spinga a violare la legge, a bere alcol in eccesso o ad assumere sostanze illegali, o che umili una persona. Segnala ogni sfida di questo tipo con il motivo «Sfida pericolosa».",
+            "Torpille è riservata alle persone di almeno 18 anni. Creando un account, confermi di avere almeno 18 anni.",
+            "Quando un contenuto viene rimosso o un account sospeso, Torpille comunica il motivo via email alla persona interessata, che può contestare la decisione rispondendo a quell'email o scrivendo a torpille.app@gmail.com.",
             "Puoi segnalare contenuti o account e bloccare subito un utente. Le segnalazioni vengono esaminate rapidamente; i contenuti possono essere filtrati, nascosti, messi in quarantena o rimossi.",
             "Chi viola queste regole può vedere rimossi i propri contenuti e l'account sospeso o escluso definitivamente."
         ]
@@ -550,6 +646,9 @@ private enum LegalDocument: String, Identifiable {
             "O Torpille pode remover conteúdo, limitar recursos, suspender ou encerrar contas que violem este acordo, as regras, a lei ou direitos de terceiros.",
             "O Torpille não permite conteúdo impróprio nem comportamento abusivo. Conteúdo sexual explícito, exploração de menores, assédio, ameaças, ódio, violência, falsidade ideológica, spam e uso ilegal são proibidos.",
             "Respeite os outros usuários. Não intimide, persiga ou humilhe ninguém, não publique informações privadas sem permissão nem incentive comportamentos perigosos.",
+            "As torpilles e os desafios devem ser seguros. É proibido lançar ou aceitar um desafio que coloque em risco a saúde ou a segurança de alguém, que incentive a violar a lei, a beber álcool em excesso ou a usar substâncias ilegais, ou que humilhe uma pessoa. Denuncie qualquer desafio assim com o motivo “Desafio perigoso”.",
+            "O Torpille é reservado a pessoas com 18 anos ou mais. Ao criar uma conta, você confirma ter pelo menos 18 anos.",
+            "Quando um conteúdo é removido ou uma conta é suspensa, o Torpille informa o motivo por email à pessoa afetada. Ela pode contestar a decisão respondendo a esse email ou escrevendo para torpille.app@gmail.com.",
             "Você pode denunciar conteúdo ou contas e bloquear imediatamente um usuário. As denúncias são analisadas rapidamente; o conteúdo pode ser filtrado, ocultado, colocado em quarentena ou removido.",
             "Quem violar estas regras poderá ter conteúdo removido e a conta suspensa ou banida permanentemente."
         ]
@@ -560,6 +659,9 @@ private enum LegalDocument: String, Identifiable {
             "Torpille peut retirer un contenu, limiter une fonctionnalité, suspendre ou fermer un compte en cas de violation de ces règles EULA, de la loi ou des droits d'autrui.",
             "Torpille n'autorise aucun contenu répréhensible ni comportement abusif. Sont notamment interdits : les contenus sexuels explicites, l'exploitation de mineurs, le harcèlement, les menaces, les discours haineux, la violence, l'usurpation d'identité, le spam et toute utilisation illégale.",
             "Tu dois respecter les autres utilisateurs. Il est interdit d'intimider, de cibler ou d'humilier une personne, de publier ses informations privées sans autorisation ou d'encourager un comportement dangereux.",
+            "Les torpilles et les défis doivent rester sans danger. Il est interdit de lancer ou de relever un défi qui met en danger la santé ou la sécurité de quiconque, qui pousse à enfreindre la loi, à une consommation excessive d'alcool ou à la prise de substances illicites, ou qui humilie une personne. Signale tout défi de ce type avec le motif « Défi dangereux ».",
+            "Torpille est réservée aux personnes de 18 ans et plus. En créant un compte, tu confirmes avoir au moins 18 ans.",
+            "Lorsqu'un contenu est retiré ou qu'un compte est suspendu, Torpille en indique le motif par email à la personne concernée. Elle peut contester la décision en répondant à cet email ou en écrivant à torpille.app@gmail.com.",
             "Tu peux signaler un contenu ou un compte et bloquer immédiatement un utilisateur. Les signalements sont examinés rapidement ; les contenus concernés peuvent être filtrés, masqués, mis en quarantaine ou supprimés.",
             "Tout utilisateur qui enfreint ces règles peut voir son contenu supprimé et son compte suspendu ou définitivement exclu."
         ]
@@ -678,10 +780,14 @@ struct ProfileSetupScreen: View {
                     accent: .violet
                 )
 
-                VStack(spacing: 16) {
+                // Création du compte : seul le pseudo est demandé. Photo, icône, prénom,
+                // nom et autres informations s’ajoutent ensuite depuis l’écran Profil.
+                VStack(alignment: .leading, spacing: 16) {
+                    // Photo de profil proposée mais facultative : sans photo,
+                    // l’icône par défaut est appliquée.
                     HStack {
                         Spacer()
-                        if vm.selectedPhotoData == nil, !vm.selectedProfileIcon.isEmpty {
+                        if vm.selectedPhotoData == nil {
                             EmojiAvatarView(profileIcon: vm.selectedProfileIcon, size: 96)
                         } else {
                             ProfileAvatarImageView(
@@ -694,97 +800,31 @@ struct ProfileSetupScreen: View {
                         Spacer()
                     }
 
-                    if !vm.email.isEmpty {
-                        HStack(spacing: 12) {
-                            Image(systemName: "envelope.fill")
-                                .foregroundStyle(ActionAccent.ocean.tint)
-                                .frame(width: 36, height: 36)
-                                .background(ActionAccent.ocean.tint.opacity(0.12))
-                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(languageService.text(.profileEmail))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Text(vm.email)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                        }
-                        .padding(14)
-                        .background(Color(.secondarySystemGroupedBackground))
-                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    }
-
                     ProfilePhotoPicker(selectedImageData: $vm.selectedPhotoData)
 
-                    if vm.selectedPhotoData == nil {
-                        ProfileIconPicker(selectedIcon: $vm.selectedProfileIcon)
-                    }
-
-                    Text(languageService.phrase("Informations obligatoires"))
-                        .font(.headline)
-
-                    TextField(languageService.phrase("Prénom"), text: $vm.firstName)
-                        .textContentType(.givenName)
-                        .textInputAutocapitalization(.words)
-                        .padding()
-                        .background(Color(.secondarySystemGroupedBackground))
-                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-
-                    TextField(languageService.phrase("Nom de famille"), text: $vm.lastName)
-                        .textContentType(.familyName)
-                        .textInputAutocapitalization(.words)
-                        .padding()
-                        .background(Color(.secondarySystemGroupedBackground))
-                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    Text(languageService.phrase("Photo de profil facultative"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .center)
 
                     TextField(languageService.text(.profilePseudoPlaceholder), text: $vm.pseudo)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .submitLabel(.continue)
+                        .onSubmit { vm.save(onDone: onDone) }
                         .padding()
                         .background(Color(.secondarySystemGroupedBackground))
                         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-
-                    Text(languageService.phrase("Informations facultatives"))
-                        .font(.headline)
-
-                    ProfileSexPicker(selection: $vm.sex)
-
-                    Toggle(languageService.phrase("Ajouter ma date de naissance"), isOn: Binding(
-                        get: { vm.birthDate != nil },
-                        set: { vm.birthDate = $0 ? Calendar.current.date(byAdding: .year, value: -18, to: Date()) : nil }
-                    ))
-
-                    if vm.birthDate != nil {
-                        DatePicker(
-                            languageService.phrase("Date de naissance"),
-                            selection: Binding(get: { vm.birthDate ?? Date() }, set: { vm.birthDate = $0 }),
-                            in: ...Date(),
-                            displayedComponents: .date
-                        )
-                    }
-
-                    TextField(languageService.phrase("Ville de domiciliation"), text: $vm.city)
-                        .textContentType(.addressCity)
-                        .textInputAutocapitalization(.words)
-                        .padding()
-                        .background(Color(.secondarySystemGroupedBackground))
-                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-
-                    TextField(languageService.phrase("Courte présentation"), text: $vm.bio, axis: .vertical)
-                        .lineLimit(2...4)
-                        .padding()
-                        .background(Color(.secondarySystemGroupedBackground))
-                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-
-                    Text(legalSectionTitle)
-                        .font(.headline)
-
-                    legalDocumentButton(document: .eula, isAccepted: vm.acceptsEULA)
-                    Label(languageService.phrase("Politique de confidentialité"), systemImage: vm.acceptsPrivacyPolicy ? "checkmark.seal.fill" : "hand.raised.fill")
-                        .foregroundStyle(vm.acceptsPrivacyPolicy ? Color.green : Color.secondary)
+                        .accessibilityIdentifier("profileSetup.pseudo")
 
                     if !vm.acceptsRequiredDocuments {
+                        Text(legalSectionTitle)
+                            .font(.headline)
+
+                        legalDocumentButton(document: .eula, isAccepted: vm.acceptsEULA)
+                        Label(languageService.phrase("Politique de confidentialité"), systemImage: vm.acceptsPrivacyPolicy ? "checkmark.seal.fill" : "hand.raised.fill")
+                            .foregroundStyle(vm.acceptsPrivacyPolicy ? Color.green : Color.secondary)
+
                         Text(legalRequirementText)
                             .font(.caption)
                             .foregroundStyle(.secondary)
