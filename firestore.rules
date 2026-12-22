@@ -260,7 +260,10 @@ service cloud.firestore {
         "updatedAt",
         "lastLatitude",
         "lastLongitude",
-        "lastLocationUpdatedAt"
+        "lastLocationUpdatedAt",
+        "birthdayMonthDay",
+        "showsBirthday",
+        "lastBirthdayGreetingYear"
       ];
     }
 
@@ -299,6 +302,8 @@ service cloud.firestore {
         && isBoolOrNull("isGhostMode")
         && isNumberOrNull("friendsCount")
         && isTimestampOrNull("birthDate")
+        && isStringOrNull("birthdayMonthDay")
+        && isBoolOrNull("showsBirthday")
         && (!("sex" in request.resource.data)
           || request.resource.data.sex == null
           || request.resource.data.sex in ["male", "female", "non_binary"])
@@ -531,7 +536,9 @@ service cloud.firestore {
           "createdAt",
           "publishedAt",
           "moderationStatus",
-          "reportCount"
+          "reportCount",
+          "soundReusable",
+          "soundConsentAt"
         ])
         && request.resource.data.id == reelId
         && request.resource.data.torpilleId == reelId
@@ -547,11 +554,20 @@ service cloud.firestore {
         && isTimestampOrNull("createdAt")
         && isStringOrNull("moderationStatus")
         && isNumberOrNull("reportCount")
+        && (!("soundReusable" in request.resource.data) || request.resource.data.soundReusable is bool)
+        && ((!("soundReusable" in request.resource.data) && !("soundConsentAt" in request.resource.data))
+          || (request.resource.data.soundReusable is bool && request.resource.data.soundConsentAt is timestamp))
         && request.resource.data.publishedAt is timestamp
         && exists(savedMessagePath(communityId, sourceMessageId))
         && get(savedMessagePath(communityId, sourceMessageId)).data.torpilleId == reelId
         && exists(torpillePath(communityId, reelId))
         && get(torpillePath(communityId, reelId)).data.fromUid == myUid();
+    }
+
+    // Gâteau d'anniversaire (01/12/2026) : afficher ou non 🎂 le jour J.
+    function isValidShowsBirthdayOnlyUpdate(uid) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(["showsBirthday", "updatedAt"])
+        && request.resource.data.showsBirthday is bool;
     }
 
     function isValidXPOnlyUserUpdate(uid) {
@@ -648,6 +664,9 @@ service cloud.firestore {
     match /contactDiscovery/{uid} { allow read, write: if false; }
     match /contactDiscoveryLimits/{uid} { allow read, write: if false; }
 
+    // Annuaire des e-mails des comptes : écrit par les Cloud Functions, consultable dans la console Firebase uniquement.
+    match /email/{uid} { allow read, write: if false; }
+
     match /users/{uid} {
       allow read: if isVerifiedEmail()
         || (isSignedIn() && myUid() == uid);
@@ -667,6 +686,7 @@ service cloud.firestore {
           isValidPushTokensOnlyUpdate(uid)
           || isValidLocationOnlyUserUpdate(uid)
           || isValidGhostModeOnlyUpdate(uid)
+          || isValidShowsBirthdayOnlyUpdate(uid)
           || isValidXPOnlyUserUpdate(uid)
           || isValidCommunityIdsOnlyUpdate(uid)
           || isValidPinnedCommunitiesOnlyUpdate(uid)
@@ -833,11 +853,37 @@ service cloud.firestore {
       allow delete: if isSignedIn() && resource.data.uid == myUid();
     }
 
+    match /beerPlaceReviews/{reviewId} {
+      allow get: if canUseVerifiedProfile();
+      allow list: if canUseVerifiedProfile() && request.query.limit <= 100;
+      allow create, update: if canUseVerifiedProfile()
+        && request.resource.data.keys().hasAll(["venueId", "authorUid", "rating", "comment", "noBeer", "updatedAt"])
+        && request.resource.data.keys().hasOnly(["venueId", "authorUid", "rating", "comment", "noBeer", "updatedAt"])
+        && request.resource.data.venueId is string
+        && request.resource.data.venueId.matches('^[a-f0-9]{64}$')
+        && reviewId == request.resource.data.venueId + "_" + myUid()
+        && request.resource.data.authorUid == myUid()
+        && request.resource.data.rating is int
+        && request.resource.data.rating >= 0 && request.resource.data.rating <= 5
+        && request.resource.data.comment is string && request.resource.data.comment.size() <= 500
+        && request.resource.data.noBeer is bool
+        && (request.resource.data.rating > 0 || request.resource.data.comment.size() > 0 || request.resource.data.noBeer)
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if canUseVerifiedProfile() && (resource == null || resource.data.authorUid == myUid());
+    }
+
     match /reels/{reelId} {
       allow read: if canUseVerifiedProfile();
       allow create: if canUseVerifiedProfile()
         && isValidReelCreate(reelId);
-      allow update: if false;
+      // Seul l'auteur peut donner ou retirer son accord pour la réutilisation
+      // du son de sa Memory. Aucun autre champ n'est modifiable.
+      allow update: if canUseVerifiedProfile()
+        && resource.data.authorUid == myUid()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["soundReusable", "soundConsentAt"])
+        && request.resource.data.soundReusable is bool
+        && request.resource.data.soundConsentAt is timestamp
+        && request.resource.data.diff(resource.data).affectedKeys().hasAny(["soundConsentAt"]);
       allow delete: if canUseVerifiedProfile()
         && resource.data.authorUid == myUid();
     }
@@ -862,7 +908,7 @@ service cloud.firestore {
         ])
         && request.resource.data.contentId is string
         && request.resource.data.contentType in ["message", "torpille", "reel", "profile"]
-        && request.resource.data.reason in ["harassment", "sexualContent", "violenceThreat", "dangerousChallenge", "hateSpeech", "spam", "unwantedContent", "other"]
+        && request.resource.data.reason in ["harassment", "sexualContent", "violenceThreat", "dangerousChallenge", "hateSpeech", "spam", "unwantedContent", "copyright", "other"]
         && request.resource.data.status == "open"
         && isStringOrNull("communityId")
         && isStringOrNull("authorUid")

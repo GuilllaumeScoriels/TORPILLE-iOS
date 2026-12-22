@@ -893,8 +893,9 @@ struct CommunityScreen: View {
                         let translated = translatedTexts[message.stableId]
                         let showsTranslation = translated != nil && !originalShownIds.contains(message.stableId)
                         Text(showsTranslation ? (translated ?? text) : text)
-                            .font(.caption)
-                            .foregroundColor(Color(red: 0.45, green: 0.72, blue: 1.0))
+                            // Texte noir en mode clair, blanc en mode sombre (comme Instagram).
+                            .font(.subheadline)
+                            .foregroundStyle(.primary)
                             .fixedSize(horizontal: false, vertical: true)
                         translationControl(for: message, text: text, showsTranslation: showsTranslation)
                     }
@@ -1904,6 +1905,7 @@ private struct TorpilleRecipientSheet: View {
                                         Text("@\(member.displayName)")
                                             .font(.body.weight(.semibold))
                                             .foregroundStyle(.primary)
+                                            .birthdayCake(uid: member.uid)
                                         Text(languageService.phrase("Membre de la communauté. Touchez pour envoyer directement la torpille."))
                                             .font(.caption)
                                             .foregroundStyle(.secondary)

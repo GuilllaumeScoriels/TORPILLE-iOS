@@ -130,6 +130,8 @@ struct ProfileHeroBanner: View {
     let xpTotal: Int64
     let photoURL: String?
     let imageData: Data?
+    /// Si fourni (écran Profil), toucher la photo ouvre l'éditeur au lieu de l'aperçu.
+    var onPhotoTap: (() -> Void)? = nil
     @State private var isShowingFullPhoto = false
 
     var body: some View {
@@ -147,7 +149,9 @@ struct ProfileHeroBanner: View {
             .shadow(color: .black.opacity(0.14), radius: 8, x: 0, y: 4)
             .contentShape(Circle())
             .onTapGesture {
-                if ProfilePhotoFullScreenView.hasPhoto(imageData: imageData, photoURL: photoURL) {
+                if let onPhotoTap {
+                    onPhotoTap()
+                } else if ProfilePhotoFullScreenView.hasPhoto(imageData: imageData, photoURL: photoURL) {
                     isShowingFullPhoto = true
                 }
             }

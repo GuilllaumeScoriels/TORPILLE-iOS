@@ -366,6 +366,7 @@ struct CommunityInfoScreen: View {
                             HStack(spacing: 8) {
                                 Text(member.displayName)
                                     .font(.headline)
+                                    .birthdayCake(uid: member.uid)
 
                                 if member.uid == vm.community?.adminUid {
                                     Text(languageService.phrase("Admin"))

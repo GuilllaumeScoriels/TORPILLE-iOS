@@ -150,7 +150,7 @@ private func extractCommunityXP(from data: [String: Any]) -> [String: Int64] {
     return result
 }
 
-private enum BasicContentFilter {
+enum BasicContentFilter {
     private static let blockedTerms = [
         "porn", "porno", "xxx", "nude", "nudes", "sexe", "suicide",
         "kill yourself", "va te tuer", "pute", "connard", "salope"
@@ -343,6 +343,8 @@ final class UserRepository {
             isGhostMode: (data["isGhostMode"] as? Bool) ?? false,
             friendsCount: (data["friendsCount"] as? Int) ?? (data["friendsCount"] as? NSNumber)?.intValue ?? 0,
             birthDate: timestampValue(from: data["birthDate"]),
+            birthdayMonthDay: data["birthdayMonthDay"] as? String,
+            showsBirthday: data["showsBirthday"] as? Bool,
             sex: (data["sex"] as? String).flatMap(ProfileSex.init(rawValue:)),
             city: data["city"] as? String,
             bio: data["bio"] as? String,
@@ -477,6 +479,19 @@ final class UserRepository {
         }
     }
 
+    /// Classement global calculé par le serveur : top 10 et mon rang uniquement
+    /// (01/12/2026). L'app ne télécharge plus tous les profils pour trier.
+    func fetchGlobalLeaderboard(communityIds: [String]) async throws -> GlobalLeaderboardResult {
+        let result = try await functions.httpsCallable("getGlobalLeaderboard").call(["communityIds": communityIds])
+        guard let data = result.data as? [String: Any] else { return GlobalLeaderboardResult() }
+        let top = (data["top"] as? [Any] ?? []).compactMap { GlobalLeaderboardEntry($0) }
+        return GlobalLeaderboardResult(
+            top: top,
+            me: GlobalLeaderboardEntry(data["me"]),
+            totalPlayers: (data["totalPlayers"] as? NSNumber)?.intValue ?? top.count
+        )
+    }
+
     /// Ordre du classement : profils avec pseudo uniquement, XP décroissant,
     /// puis pseudo, puis identifiant pour un ordre stable.
     static func leaderboardOrder(_ profiles: [UserProfile]) -> [UserProfile] {
@@ -534,7 +549,6 @@ final class UserRepository {
 
         let pseudoKey = clean.normalizedPseudoKey
         let userRef = users.document(uid)
-        let currentEmail = auth.currentUser?.email?.trimmingCharacters(in: .whitespacesAndNewlines)
         let now = Timestamp(date: Date())
 
         let userSnapshot = try await userRef.getDocument()
@@ -580,8 +594,12 @@ final class UserRepository {
 
         if let birthDate {
             payload["birthDate"] = Timestamp(date: birthDate)
-        } else if let existingBirthDate = existingData["birthDate"] as? Timestamp {
-            payload["birthDate"] = existingBirthDate
+            payload["birthdayMonthDay"] = BirthdayCalendar.monthDay(from: birthDate)
+        } else if existingData["birthDate"] != nil {
+            // Date de naissance retirée dans le profil (01/12/2026) : elle est
+            // supprimée, avec le jour d'anniversaire (plus de 🎂 ni de notification).
+            payload["birthDate"] = FieldValue.delete()
+            payload["birthdayMonthDay"] = FieldValue.delete()
         }
         payload["sex"] = sex.map { $0.rawValue as Any } ?? NSNull()
         payload["city"] = cleanCity
@@ -599,9 +617,8 @@ final class UserRepository {
             payload["moderationRulesAcceptedAt"] = now
         }
 
-        if let currentEmail, !currentEmail.isEmpty {
-            payload["email"] = currentEmail
-        }
+        // L’e-mail n’est plus copié dans le profil (lisible par les autres membres) :
+        // il reste dans Firebase Auth et dans la collection serveur « email ».
 
         if let resolvedPhotoURL, !resolvedPhotoURL.isEmpty {
             payload["photoUrl"] = resolvedPhotoURL
@@ -2956,7 +2973,9 @@ final class CommunityRepository {
             createdAt: message.createdAt,
             publishedAt: publishedAt,
             moderationStatus: "pending",
-            reportCount: 0
+            reportCount: 0,
+            soundReusable: MemorySoundConsent.defaultChoice(uid: uid) == true ? true : nil,
+            soundConsentAt: MemorySoundConsent.defaultChoice(uid: uid) == true ? publishedAt : nil
         ), forDocument: reelRef)
         try await batch.commit()
     }
@@ -3006,6 +3025,88 @@ final class CommunityRepository {
         ], forDocument: torpilleRef, merge: true)
         batch.deleteDocument(reels.document(reel.torpilleId))
         try await batch.commit()
+    }
+
+    // MARK: Sons des Memories (01/12/2026)
+    //
+    // Le son d'une Memory n'est réutilisable par les autres que si son auteur
+    // l'a explicitement autorisé (champ `soundReusable`). Sans réponse, rien
+    // n'est partagé. Retirer l'accord ou la Memory retire le son de la liste.
+
+    /// Donne ou retire l'accord pour une Memory.
+    func setReelSoundReusable(_ reel: PublishedReel, reusable: Bool) async throws {
+        guard let uid = auth.currentUser?.uid else { throw TorpilleError.notAuthenticated }
+        guard reel.authorUid == uid else {
+            throw TorpilleError.missingData("Seul l'auteur peut modifier cette Memory.")
+        }
+        try await reels.document(reel.torpilleId.isEmpty ? reel.stableId : reel.torpilleId).updateData([
+            "soundReusable": reusable,
+            "soundConsentAt": Timestamp(date: Date())
+        ])
+    }
+
+    /// Mes Memories publiées (pour le choix « toutes mes Memories »).
+    func myPublishedReels() async throws -> [PublishedReel] {
+        guard let uid = auth.currentUser?.uid else { throw TorpilleError.notAuthenticated }
+        let snapshot = try await reels.whereField("authorUid", isEqualTo: uid).limit(to: 200).getDocuments()
+        return snapshot.documents.compactMap { doc -> PublishedReel? in
+            var value = try? doc.data(as: PublishedReel.self)
+            value?.id = doc.documentID
+            return value
+        }
+    }
+
+    /// Applique le même choix à toutes mes Memories, et le retient pour les
+    /// prochaines Memories publiées depuis cet appareil.
+    func setAllMyReelsSoundReusable(_ reusable: Bool) async throws {
+        guard let uid = auth.currentUser?.uid else { throw TorpilleError.notAuthenticated }
+        let mine = try await myPublishedReels()
+        let now = Timestamp(date: Date())
+        for chunk in stride(from: 0, to: mine.count, by: 400).map({ Array(mine[$0..<min($0 + 400, mine.count)]) }) {
+            let batch = db.batch()
+            for reel in chunk {
+                batch.updateData(["soundReusable": reusable, "soundConsentAt": now],
+                                 forDocument: reels.document(reel.torpilleId.isEmpty ? reel.stableId : reel.torpilleId))
+            }
+            try await batch.commit()
+        }
+        MemorySoundConsent.setDefaultChoice(reusable, uid: uid)
+    }
+
+    /// Sons des Memories autorisés par leurs auteurs, du plus récent au plus
+    /// ancien. Exclut les contenus en modération et les utilisateurs bloqués.
+    func reusableMemorySounds(limit: Int = 60) async -> [MemorySound] {
+        guard let snapshot = try? await reels.whereField("soundReusable", isEqualTo: true).limit(to: 200).getDocuments() else {
+            return []
+        }
+        let values = snapshot.documents.compactMap { doc -> PublishedReel? in
+            var value = try? doc.data(as: PublishedReel.self)
+            value?.id = doc.documentID
+            return value
+        }
+        let visible = await filterReels(values)
+            .filter { $0.allowsSoundReuse && ($0.videoUrl != nil || $0.videoPath != nil) }
+            .sorted { ($0.publishedAt?.dateValue() ?? .distantPast) > ($1.publishedAt?.dateValue() ?? .distantPast) }
+            .prefix(limit)
+        return await enrichReelsWithAuthorProfiles(Array(visible)).map { reel in
+            MemorySound(id: reel.stableId, authorUid: reel.authorUid, authorPseudo: reel.authorPseudo,
+                        videoUrl: reel.videoUrl, videoPath: reel.videoPath, videoBucket: reel.videoBucket)
+        }
+    }
+
+    /// Adresse de lecture de la vidéo dont on extrait le son.
+    func playbackURL(for sound: MemorySound) async throws -> URL {
+        if let directURL = sound.videoUrl, let url = URL(string: directURL) {
+            return url
+        }
+        if let videoPath = sound.videoPath {
+            do {
+                return try await getSignedPlaybackURL(videoPath: videoPath, videoBucket: sound.videoBucket)
+            } catch {
+                return try await getStoragePlaybackURL(path: videoPath, bucket: sound.videoBucket)
+            }
+        }
+        throw TorpilleError.videoNotAvailable
     }
 
     func sendVideoTorpille(

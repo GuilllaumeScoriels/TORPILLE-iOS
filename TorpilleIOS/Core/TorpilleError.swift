@@ -69,7 +69,8 @@ enum UserFacingError {
         if error.domain == "FIRAuthErrorDomain" {
             switch error.code {
             case 17008: return "Adresse email invalide. Vérifie le format, par exemple nom@example.com."
-            case 17009, 17004: return "Email ou mot de passe incorrect."
+            case 17009: return "Mot de passe incorrect. Vérifie-le ou réinitialise-le."
+            case 17004: return "Adresse e-mail ou mot de passe incorrect. Vérifie l’adresse saisie ou réinitialise ton mot de passe."
             case 17011: return "Aucun compte ne correspond à cet email."
             case 17007: return "Cette adresse email est déjà utilisée. Connecte-toi ou réinitialise ton mot de passe."
             case 17026: return "Choisis un mot de passe d’au moins 6 caractères."

@@ -462,12 +462,14 @@ final class AuthViewModel: ObservableObject {
         }
     }
 
-    func checkEmailVerification(refreshToken: @escaping () async throws -> Void, onVerified: @escaping () async throws -> Void) {
+    func checkEmailVerification(showUnverifiedMessage: Bool = true, refreshToken: @escaping () async throws -> Void, onVerified: @escaping () async throws -> Void) {
         run(onSuccess: {}) {
             try await self.authRepository.reloadCurrentUser()
             try Task.checkCancellation()
             guard self.authRepository.isCurrentUserEmailVerified else {
-                self.infoMessage = self.languageService.phrase("L’adresse n’est pas encore vérifiée.")
+                if showUnverifiedMessage {
+                    self.infoMessage = self.languageService.phrase("L’adresse n’est pas encore vérifiée.")
+                }
                 return
             }
             try await refreshToken()
@@ -1108,6 +1110,12 @@ enum LeaderboardXP {
 @MainActor
 final class GlobalLeaderboardViewModel: ObservableObject {
     @Published var players: [UserProfile] = []
+    /// Top 10 et mon rang, calculés par le serveur (01/12/2026). Personne ne
+    /// reçoit plus le classement complet de tous les joueurs.
+    @Published var leaderboard = GlobalLeaderboardResult()
+    @Published var isLoading = false
+    @Published var loadError: String?
+    private var loadTask: Task<Void, Never>?
     @Published var availableCommunities: [Community] = []
     @Published var selectedCommunityIds: Set<String> = []
     @Published var currentUserId: String?
@@ -1154,26 +1162,19 @@ final class GlobalLeaderboardViewModel: ObservableObject {
     }
 
     func start() {
-        leaderboardRegistration?.remove()
         communitiesRegistration?.remove()
-
         currentUserId = authRepository.currentUID
-
-        leaderboardRegistration = repo.observeGlobalLeaderboard { [weak self] values in
-            DispatchQueue.main.async {
-                self?.allPlayers = values
-                self?.refreshPlayers()
-            }
-        }
 
         communitiesRegistration = communityRepository.observeCommunitiesForMe { [weak self] values in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.availableCommunities = values
                 let validIds = Set(values.map(\.stableId))
-                self.selectedCommunityIds = self.selectedCommunityIds.intersection(validIds)
-                self.updateMemberListeners(for: validIds)
-                self.refreshPlayers()
+                let filtered = self.selectedCommunityIds.intersection(validIds)
+                if filtered != self.selectedCommunityIds {
+                    self.selectedCommunityIds = filtered
+                    self.reload()
+                }
             }
         }
 
@@ -1190,6 +1191,29 @@ final class GlobalLeaderboardViewModel: ObservableObject {
             } catch {
                 print(userErrorMessage(error))
             }
+            reload()
+        }
+        reload()
+    }
+
+    /// Recharge le top 10 et mon rang depuis le serveur.
+    func reload() {
+        loadTask?.cancel()
+        let filters = Array(selectedCommunityIds).sorted()
+        isLoading = true
+        loadTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await self.repo.fetchGlobalLeaderboard(communityIds: filters)
+                guard !Task.isCancelled else { return }
+                self.leaderboard = result
+                self.players = result.top.map(Self.profile(from:))
+                self.loadError = nil
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.loadError = userErrorMessage(error)
+            }
+            self.isLoading = false
         }
     }
 
@@ -1199,41 +1223,35 @@ final class GlobalLeaderboardViewModel: ObservableObject {
         } else {
             selectedCommunityIds.insert(communityId)
         }
-        refreshPlayers()
+        reload()
     }
 
     func clearCommunityFilters() {
         selectedCommunityIds.removeAll()
-        refreshPlayers()
+        reload()
     }
 
-    private func refreshPlayers() {
-        let profiles = Self.applyingLiveXP(liveXPByCommunity, to: allPlayers)
-        players = Self.rankedPlayers(profiles, selectedCommunityIds: selectedCommunityIds, currentUserId: currentUserId)
+    func rank(of player: UserProfile) -> Int {
+        leaderboard.top.first { $0.uid == player.uid }?.rank ?? 0
     }
 
-    private func updateMemberListeners(for communityIds: Set<String>) {
-        let cleanIds = Set(communityIds.filter { !$0.isEmpty })
-        for communityId in Set(memberRegistrations.keys).subtracting(cleanIds) {
-            memberRegistrations[communityId]?.remove()
-            memberRegistrations.removeValue(forKey: communityId)
-            liveXPByCommunity.removeValue(forKey: communityId)
-        }
-        for communityId in cleanIds.subtracting(memberRegistrations.keys) {
-            memberRegistrations[communityId] = communityRepository.observeMembers(communityId) { [weak self] members in
-                DispatchQueue.main.async {
-                    guard let self, self.memberRegistrations[communityId] != nil else { return }
-                    var xpByUser: [String: Int64] = [:]
-                    for member in members {
-                        let uid = member.uid.isEmpty ? (member.documentId ?? "") : member.uid
-                        guard !uid.isEmpty else { continue }
-                        xpByUser[uid] = member.xpInCommunity
-                    }
-                    self.liveXPByCommunity[communityId] = xpByUser
-                    self.refreshPlayers()
-                }
-            }
-        }
+    nonisolated static func profile(from entry: GlobalLeaderboardEntry) -> UserProfile {
+        UserProfile(
+            uid: entry.uid,
+            email: "",
+            pseudo: entry.pseudo,
+            pseudoKey: "",
+            photoUrl: entry.photoUrl,
+            profileIcon: entry.profileIcon,
+            communityIds: [],
+            pinnedCommunityIds: [],
+            communityXP: [:],
+            xpTotal: entry.xp,
+            fcmToken: nil,
+            termsAcceptedAt: nil,
+            moderationRulesAcceptedAt: nil,
+            updatedAt: nil
+        )
     }
 
     /// Remplace, pour les communautés suivies en direct, l'XP stocké dans les
@@ -1272,14 +1290,17 @@ final class GlobalLeaderboardViewModel: ObservableObject {
     }
 
     func displayedXP(for player: UserProfile) -> Int64 {
-        LeaderboardXP.displayedXP(for: player, selectedCommunityIds: selectedCommunityIds)
+        leaderboard.top.first { $0.uid == player.uid }?.xp ?? player.xpTotal
     }
 
     func openPublicProfile(_ player: UserProfile) {
-        selectedPublicProfile = player
+        Task {
+            selectedPublicProfile = (try? await communityRepository.publicUserProfile(uid: player.uid)) ?? player
+        }
     }
 
     deinit {
+        loadTask?.cancel()
         leaderboardRegistration?.remove()
         communitiesRegistration?.remove()
         memberRegistrations.values.forEach { $0.remove() }
@@ -2446,6 +2467,62 @@ final class ReelsViewModel: ObservableObject {
                 self?.reels = values
             }
         }
+        checkSoundConsentPrompt()
+    }
+
+    // MARK: Sons des Memories
+
+    @Published var showsSoundConsentPrompt = false
+    private var soundConsentChecked = false
+
+    /// Une seule fois : si j'ai des Memories sans choix sur leur son, je propose
+    /// de les autoriser toutes, aucune, ou de choisir une par une.
+    private func checkSoundConsentPrompt() {
+        let uid = repo.currentUID
+        guard !soundConsentChecked, !uid.isEmpty, !MemorySoundConsent.wasAsked(uid: uid) else { return }
+        soundConsentChecked = true
+        Task {
+            guard let mine = try? await repo.myPublishedReels() else { return }
+            if mine.contains(where: { $0.soundReusable == nil }) {
+                showsSoundConsentPrompt = true
+            }
+        }
+    }
+
+    func answerSoundConsentForAll(_ reusable: Bool) {
+        error = nil
+        infoMessage = nil
+        MemorySoundConsent.markAsked(uid: repo.currentUID)
+        Task {
+            do {
+                try await repo.setAllMyReelsSoundReusable(reusable)
+                infoMessage = reusable
+                    ? "Le son de tes Memories peut être réutilisé par les autres membres."
+                    : "Le son de tes Memories ne sera pas réutilisé."
+            } catch {
+                self.error = userErrorMessage(error)
+            }
+        }
+    }
+
+    func chooseSoundConsentOneByOne() {
+        MemorySoundConsent.markAsked(uid: repo.currentUID)
+        infoMessage = "Choisis pour chaque Memory avec le bouton « Son réutilisable »."
+    }
+
+    func setSoundReusable(_ reel: PublishedReel, reusable: Bool) {
+        error = nil
+        infoMessage = nil
+        Task {
+            do {
+                try await repo.setReelSoundReusable(reel, reusable: reusable)
+                infoMessage = reusable
+                    ? "Le son de cette Memory peut être réutilisé."
+                    : "Le son de cette Memory n'est plus réutilisable."
+            } catch {
+                self.error = userErrorMessage(error)
+            }
+        }
     }
 
     func removeFromMemories(_ reel: PublishedReel) {
@@ -2821,6 +2898,9 @@ final class MapViewModel: ObservableObject {
     }
 
     var annotations: [MapMemberAnnotation] {
+        // Réciprocité (01/12/2026) : en mode fantôme, on cache sa position ET on
+        // ne voit plus celle des autres.
+        guard isAutoSharingEnabled, !isGhostMode else { return [] }
         // Comme Snap Map : chaque membre reste affiché à sa dernière position
         // enregistrée, avec l'heure de cette mise à jour. Le mode fantôme
         // efface la position côté serveur, elle disparaît donc d'elle-même.
@@ -3027,6 +3107,53 @@ final class LaunchLocationSyncViewModel: ObservableObject {
     /// puis toutes les 5 minutes, uniquement si l'utilisateur a activé le
     /// partage automatique, n'est pas en mode fantôme et a déjà autorisé la
     /// localisation (aucune demande système n'est affichée d'ici).
+    // MARK: Proposition de partage automatique (01/12/2026)
+    //
+    // Le partage n'est jamais activé sans accord (RGPD : protection des données
+    // par défaut, pas de case pré-cochée). L'app le propose une seule fois après
+    // la connexion ; si la personne accepte, la position se partage ensuite
+    // toute seule chaque fois que l'app est active.
+
+    @Published var showsAutoSharingPrompt = false
+
+    func checkAutoSharingPrompt() async {
+        let uid = authRepository.currentUID
+        guard !uid.isEmpty, authRepository.isCurrentUserEmailVerified,
+              !AutoLocationSharing.isEnabled(for: uid),
+              !AutoLocationSharing.wasAsked(for: uid),
+              !UserDefaults.standard.bool(forKey: MapViewModel.ghostModeStorageKey(for: uid)) else { return }
+        // Laisse d'abord passer la demande de notifications.
+        try? await Task.sleep(for: .seconds(2))
+        guard !Task.isCancelled, authRepository.currentUID == uid else { return }
+        showsAutoSharingPrompt = true
+    }
+
+    func acceptAutoSharing() {
+        let uid = authRepository.currentUID
+        AutoLocationSharing.markAsked(for: uid)
+        Task {
+            do {
+                let location = try await locationService.currentLocation()
+                let communityIds = try await repo.myCommunityIds()
+                try await repo.setGhostMode(false, in: communityIds)
+                UserDefaults.standard.set(false, forKey: MapViewModel.ghostModeStorageKey(for: uid))
+                AutoLocationSharing.setEnabled(true, for: uid)
+                if try await repo.updateMyLocation(in: communityIds,
+                                                   latitude: location.coordinate.latitude,
+                                                   longitude: location.coordinate.longitude) {
+                    AutoLocationSharing.markPublished(for: uid)
+                }
+            } catch {
+                AutoLocationSharing.setEnabled(false, for: uid)
+                lastError = userErrorMessage(error)
+            }
+        }
+    }
+
+    func declineAutoSharing() {
+        AutoLocationSharing.markAsked(for: authRepository.currentUID)
+    }
+
     func runAutoLocationWhileActive() async {
         while !Task.isCancelled {
             await publishAutoLocationIfNeeded()
@@ -3134,6 +3261,16 @@ enum AutoLocationSharing {
     static func setEnabled(_ enabled: Bool, for uid: String) {
         guard !uid.isEmpty else { return }
         UserDefaults.standard.set(enabled, forKey: enabledKey(uid))
+    }
+
+    /// La proposition « partager automatiquement ? » a déjà été faite sur cet appareil.
+    static func wasAsked(for uid: String) -> Bool {
+        !uid.isEmpty && UserDefaults.standard.bool(forKey: "torpille.autoLocation.asked.\(uid)")
+    }
+
+    static func markAsked(for uid: String) {
+        guard !uid.isEmpty else { return }
+        UserDefaults.standard.set(true, forKey: "torpille.autoLocation.asked.\(uid)")
     }
 
     static func markPublished(for uid: String, at date: Date = Date()) {

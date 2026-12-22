@@ -157,7 +157,7 @@ final class ReviewSignInTests: XCTestCase {
         vm = model(repo)
         vm.signIn(hasAcceptedRequiredDocuments: true) { XCTFail("Invalid credentials") }
         try await settle(vm)
-        XCTAssertEqual(vm.error, "Email ou mot de passe incorrect.")
+        XCTAssertEqual(vm.error, "Mot de passe incorrect. Vérifie-le ou réinitialise-le.")
         repo.signInError = nil
         var completed = false
         vm.signIn(hasAcceptedRequiredDocuments: true) { completed = true }
@@ -425,10 +425,16 @@ final class RegistrationFlowTests: XCTestCase {
         try await settle(vm)
         XCTAssertNotNil(vm.infoMessage)
 
+        vm.checkEmailVerification(showUnverifiedMessage: false, refreshToken: { XCTFail("Email still unverified") }) {
+            XCTFail("Email still unverified")
+        }
+        try await settle(vm)
+        XCTAssertNil(vm.infoMessage)
+
         repo.isCurrentUserEmailVerified = true
         var refreshed = false
         var verified = false
-        vm.checkEmailVerification(refreshToken: { refreshed = true }) { verified = refreshed }
+        vm.checkEmailVerification(showUnverifiedMessage: false, refreshToken: { refreshed = true }) { verified = refreshed }
         try await settle(vm)
         XCTAssertTrue(verified)
         XCTAssertNil(vm.error)

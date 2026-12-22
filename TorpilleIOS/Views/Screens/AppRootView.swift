@@ -167,7 +167,18 @@ struct AppRootView: View {
         .task(id: scenePhase == .active) {
             // Partage automatique de la position (si activé) tant que l'app est ouverte.
             guard scenePhase == .active else { return }
+            await launchLocationSyncViewModel.checkAutoSharingPrompt()
             await launchLocationSyncViewModel.runAutoLocationWhileActive()
+        }
+        .confirmationDialog(
+            languageService.phrase("Partager ta position automatiquement ?"),
+            isPresented: $launchLocationSyncViewModel.showsAutoSharingPrompt,
+            titleVisibility: .visible
+        ) {
+            Button(languageService.phrase("Activer le partage")) { launchLocationSyncViewModel.acceptAutoSharing() }
+            Button(languageService.phrase("Pas maintenant")) { launchLocationSyncViewModel.declineAutoSharing() }
+        } message: {
+            Text(languageService.phrase("Quand le partage est activé, ta position se met à jour toute seule quand Torpille est ouverte, et tu vois celle des membres de tes communautés. En mode fantôme, ta position est cachée et tu ne vois plus celle des autres. Tu peux changer d’avis à tout moment depuis la carte."))
         }
         .onReceive(notificationService.$pendingNavigation) { target in
             Task { @MainActor in openPendingNotification(target) }
@@ -365,7 +376,7 @@ struct MainTabView: View {
         }
         .onAppear { visitedTabs.insert(selectedTab) }
         .onChange(of: selectedTab) { _, tab in visitedTabs.insert(tab) }
-        .toolbarBackground(Color.white, for: .tabBar)
+        .toolbarBackground(Color(.systemBackground), for: .tabBar)
         .toolbarBackground(.visible, for: .tabBar)
         .toolbarColorScheme(.light, for: .tabBar)
         .environment(\.locale, languageService.locale)

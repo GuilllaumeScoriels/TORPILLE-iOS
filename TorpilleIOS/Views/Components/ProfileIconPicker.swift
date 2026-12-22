@@ -2,6 +2,8 @@ import SwiftUI
 import PhotosUI
 import UIKit
 import ImageIO
+import FirebaseAuth
+import FirebaseFirestore
 
 private actor ProfileAvatarImagePipeline {
     static let shared = ProfileAvatarImagePipeline()
@@ -638,5 +640,339 @@ extension ProfilePhotoFullScreenView {
     static func hasPhoto(imageData: Data?, photoURL: String?) -> Bool {
         if let imageData, UIImage(data: imageData) != nil { return true }
         return photoURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+}
+
+// MARK: - Photo de profil : affichage en grand, recadrage et changement (01/12/2026)
+//
+// Sur l'écran Profil, le bouton « Choisir une photo » est remplacé par un
+// toucher sur la photo (comme sur Instagram) : elle s'affiche en grand, avec
+// « Recadrer » et « Changer la photo ».
+
+private struct CropSource: Identifiable {
+    let id = UUID()
+    let image: UIImage
+}
+
+struct ProfilePhotoEditorView: View {
+    let photoURL: String?
+    let imageData: Data?
+    let onSave: (Data) -> Void
+
+    @EnvironmentObject private var languageService: AppLanguageService
+    @Environment(\.dismiss) private var dismiss
+    @State private var image: UIImage?
+    @State private var isLoading = true
+    @State private var pickerItem: PhotosPickerItem?
+    @State private var cropSource: CropSource?
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            VStack(spacing: 24) {
+                Spacer()
+                Group {
+                    if let image {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                    } else if isLoading {
+                        ProgressView().tint(.white)
+                    } else {
+                        Image(systemName: "person.crop.circle.fill")
+                            .resizable()
+                            .scaledToFit()
+                            .foregroundStyle(.white.opacity(0.5))
+                    }
+                }
+                .frame(width: 300, height: 300)
+                .clipShape(Circle())
+                .accessibilityLabel(Text(languageService.phrase("Photo de profil")))
+                Spacer()
+
+                HStack(spacing: 12) {
+                    if let image {
+                        Button {
+                            cropSource = CropSource(image: image)
+                        } label: {
+                            Label(languageService.phrase("Recadrer"), systemImage: "crop")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.white)
+                        .accessibilityIdentifier("profilePhoto.crop")
+                    }
+                    PhotosPicker(selection: $pickerItem, matching: .images) {
+                        Label(languageService.phrase(image == nil ? "Ajouter une photo" : "Changer la photo"),
+                              systemImage: "photo.on.rectangle")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("profilePhoto.change")
+                }
+                .controlSize(.large)
+                .padding(.horizontal, 24)
+                .padding(.bottom, 24)
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            Button { dismiss() } label: {
+                Image(systemName: "xmark")
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 40, height: 40)
+                    .background(.white.opacity(0.18))
+                    .clipShape(Circle())
+            }
+            .padding()
+            .accessibilityLabel(Text(languageService.phrase("Fermer")))
+        }
+        .preferredColorScheme(.dark)
+        .task { await loadCurrentPhoto() }
+        .task(id: pickerItem) {
+            guard let pickerItem,
+                  let data = try? await pickerItem.loadTransferable(type: Data.self),
+                  let picked = UIImage(data: data) else { return }
+            self.pickerItem = nil
+            // Comme sur Instagram : une nouvelle photo passe d'abord par le recadrage.
+            cropSource = CropSource(image: picked)
+        }
+        .fullScreenCover(item: $cropSource) { source in
+            ProfilePhotoCropView(image: source.image, onCancel: { cropSource = nil }) { data in
+                cropSource = nil
+                image = UIImage(data: data)
+                onSave(data)
+                dismiss()
+            }
+            .environmentObject(languageService)
+        }
+    }
+
+    private func loadCurrentPhoto() async {
+        defer { isLoading = false }
+        if let imageData, let local = UIImage(data: imageData) {
+            image = local
+            return
+        }
+        if let photoURL, !photoURL.isEmpty, let url = URL(string: photoURL) {
+            image = await ProfilePhotoFullImageLoader.shared.image(for: url)
+        }
+    }
+}
+
+/// Recadrage carré (affiché en cercle) : glisser pour déplacer, pincer pour zoomer.
+struct ProfilePhotoCropView: View {
+    let image: UIImage
+    let onCancel: () -> Void
+    let onDone: (Data) -> Void
+
+    @EnvironmentObject private var languageService: AppLanguageService
+    @State private var scale: CGFloat = 1
+    @State private var lastScale: CGFloat = 1
+    @State private var offset: CGSize = .zero
+    @State private var lastOffset: CGSize = .zero
+
+    var body: some View {
+        GeometryReader { geo in
+            let side = max(100, min(geo.size.width, geo.size.height) - 48)
+            let base = baseScale(side: side)
+            ZStack {
+                Color.black.ignoresSafeArea()
+
+                Image(uiImage: image)
+                    .resizable()
+                    .frame(width: image.size.width * base * scale, height: image.size.height * base * scale)
+                    .offset(offset)
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .clipped()
+
+                // Assombrit tout sauf le cercle de recadrage.
+                Rectangle()
+                    .fill(Color.black.opacity(0.55))
+                    .mask {
+                        ZStack {
+                            Rectangle()
+                            Circle().frame(width: side, height: side).blendMode(.destinationOut)
+                        }
+                        .compositingGroup()
+                    }
+                    .allowsHitTesting(false)
+                Circle()
+                    .stroke(Color.white, lineWidth: 2)
+                    .frame(width: side, height: side)
+                    .allowsHitTesting(false)
+
+                VStack {
+                    Text(languageService.phrase("Déplace et zoome pour recadrer"))
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .padding(.top, 16)
+                    Spacer()
+                    HStack {
+                        Button(languageService.phrase("Annuler"), action: onCancel)
+                            .foregroundStyle(.white)
+                        Spacer()
+                        Button(languageService.phrase("Valider")) {
+                            if let data = croppedData(side: side, base: base) { onDone(data) }
+                        }
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                        .accessibilityIdentifier("profilePhoto.cropDone")
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 24)
+                }
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                SimultaneousGesture(
+                    DragGesture()
+                        .onChanged { value in
+                            offset = clamped(CGSize(width: lastOffset.width + value.translation.width,
+                                                    height: lastOffset.height + value.translation.height),
+                                             side: side, base: base)
+                        }
+                        .onEnded { _ in lastOffset = offset },
+                    MagnifyGesture()
+                        .onChanged { value in
+                            scale = min(max(lastScale * value.magnification, 1), 5)
+                            offset = clamped(offset, side: side, base: base)
+                        }
+                        .onEnded { _ in
+                            lastScale = scale
+                            lastOffset = offset
+                        }
+                )
+            )
+        }
+        .preferredColorScheme(.dark)
+        .statusBarHidden()
+    }
+
+    /// Échelle qui fait remplir le cercle par le plus petit côté de la photo.
+    private func baseScale(side: CGFloat) -> CGFloat {
+        let shortest = max(1, min(image.size.width, image.size.height))
+        return side / shortest
+    }
+
+    /// Empêche de laisser un bord vide dans le cercle.
+    private func clamped(_ proposed: CGSize, side: CGFloat, base: CGFloat) -> CGSize {
+        let width = image.size.width * base * scale
+        let height = image.size.height * base * scale
+        let maxX = max(0, (width - side) / 2)
+        let maxY = max(0, (height - side) / 2)
+        return CGSize(width: min(max(proposed.width, -maxX), maxX),
+                      height: min(max(proposed.height, -maxY), maxY))
+    }
+
+    /// Découpe la zone visible dans le cercle et l'exporte en JPEG carré (1024 px max).
+    private func croppedData(side: CGFloat, base: CGFloat) -> Data? {
+        let total = base * scale
+        let cropSide = side / total
+        let centerX = image.size.width / 2 - offset.width / total
+        let centerY = image.size.height / 2 - offset.height / total
+        let cropRect = CGRect(x: centerX - cropSide / 2, y: centerY - cropSide / 2, width: cropSide, height: cropSide)
+        let outputSide = min(1024, max(1, cropSide * image.scale))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: outputSide, height: outputSide), format: format)
+        let rendered = renderer.image { _ in
+            let factor = outputSide / cropSide
+            // draw(in:) applique l'orientation de la photo.
+            image.draw(in: CGRect(x: -cropRect.minX * factor, y: -cropRect.minY * factor,
+                                  width: image.size.width * factor, height: image.size.height * factor))
+        }
+        return rendered.jpegData(compressionQuality: 0.88)
+    }
+}
+
+
+// MARK: - Gâteau d'anniversaire à côté du pseudo (01/12/2026)
+
+/// Jours d'anniversaire (« MM-dd ») des membres affichés, chargés à la demande
+/// par lots et gardés en mémoire pendant la session.
+@MainActor
+final class BirthdayDirectory: ObservableObject {
+    static let shared = BirthdayDirectory()
+
+    @Published private(set) var monthDays: [String: String] = [:]
+    private var requested: Set<String> = []
+    private var pending: Set<String> = []
+    private var flushTask: Task<Void, Never>?
+
+    func request(_ uid: String) {
+        let clean = uid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, !requested.contains(clean) else { return }
+        requested.insert(clean)
+        pending.insert(clean)
+        flushTask?.cancel()
+        flushTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !Task.isCancelled else { return }
+            await self?.flush()
+        }
+    }
+
+    private func flush() async {
+        let uids = Array(pending)
+        pending.removeAll()
+        let users = Firestore.firestore().collection("users")
+        for start in stride(from: 0, to: uids.count, by: 30) {
+            let chunk = Array(uids[start..<min(start + 30, uids.count)])
+            guard let snapshot = try? await users.whereField(FieldPath.documentID(), in: chunk).getDocuments() else { continue }
+            for document in snapshot.documents {
+                let data = document.data()
+                guard (data["showsBirthday"] as? Bool) != false else { continue }
+                if let monthDay = data["birthdayMonthDay"] as? String, !monthDay.isEmpty {
+                    monthDays[document.documentID] = monthDay
+                } else if let birthDate = data["birthDate"] as? Timestamp {
+                    monthDays[document.documentID] = BirthdayCalendar.legacyMonthDay(from: birthDate.dateValue())
+                }
+            }
+        }
+    }
+
+    func isBirthdayToday(_ uid: String, now: Date = Date()) -> Bool {
+        guard let monthDay = monthDays[uid] else { return false }
+        return BirthdayCalendar.isToday(monthDay, now: now)
+    }
+
+    /// Mon choix d'afficher ou non le gâteau le jour de mon anniversaire.
+    static func setShowsMyBirthday(_ shows: Bool) async throws {
+        guard let uid = Auth.auth().currentUser?.uid else { throw TorpilleError.notAuthenticated }
+        try await Firestore.firestore().collection("users").document(uid).updateData([
+            "showsBirthday": shows,
+            "updatedAt": Timestamp(date: Date())
+        ])
+        if shows {
+            shared.requested.remove(uid)
+        } else {
+            shared.monthDays.removeValue(forKey: uid)
+        }
+    }
+}
+
+/// Ajoute « 🎂 » après le pseudo le jour de l'anniversaire du membre, selon la
+/// date du jour de l'utilisateur connecté : `Text(pseudo).birthdayCake(uid:)`.
+struct BirthdayCakeModifier: ViewModifier {
+    let uid: String
+    @ObservedObject private var directory = BirthdayDirectory.shared
+
+    func body(content: Content) -> some View {
+        HStack(spacing: 4) {
+            content
+            if directory.isBirthdayToday(uid) {
+                Text("🎂")
+                    .accessibilityLabel(Text("Anniversaire aujourd’hui"))
+            }
+        }
+        .task(id: uid) { directory.request(uid) }
+    }
+}
+
+extension View {
+    func birthdayCake(uid: String) -> some View {
+        modifier(BirthdayCakeModifier(uid: uid))
     }
 }

@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 
 struct VerifyEmailScreen: View {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var vm: AuthViewModel
     @ObservedObject private var languageService: AppLanguageService
     let repository: AuthRepository
@@ -34,9 +35,7 @@ struct VerifyEmailScreen: View {
                     .textSelection(.enabled)
                     .foregroundStyle(.secondary)
                 Button(languageService.phrase("J’ai vérifié mon e-mail")) {
-                    vm.checkEmailVerification(refreshToken: {
-                        try await repository.refreshIDToken()
-                    }, onVerified: onVerified)
+                    checkVerification(showUnverifiedMessage: true)
                 }
                 .buttonStyle(.borderedProminent)
                 Button(languageService.phrase("Renvoyer le lien")) {
@@ -52,6 +51,17 @@ struct VerifyEmailScreen: View {
             .padding(24)
         }
         .navigationTitle("Torpille")
+        .task(id: scenePhase) {
+            if scenePhase == .active {
+                checkVerification(showUnverifiedMessage: false)
+            }
+        }
+    }
+
+    private func checkVerification(showUnverifiedMessage: Bool) {
+        vm.checkEmailVerification(showUnverifiedMessage: showUnverifiedMessage, refreshToken: {
+            try await repository.refreshIDToken()
+        }, onVerified: onVerified)
     }
 }
 
@@ -155,8 +165,10 @@ struct AuthScreen: View {
                 Button {
                     if completingSignIn {
                         guard DeviceLegalAcceptance.recordForAccount(legalAcceptance, uid: vm.currentUID) else { return }
-                        showsLegalAcceptance = false
-                        vm.completeSignIn(onSuccess: onSignedIn)
+                        vm.completeSignIn {
+                            try await onSignedIn()
+                            showsLegalAcceptance = false
+                        }
                     } else {
                         guard DeviceLegalAcceptance.record(legalAcceptance) else { return }
                         hasContinuedFromLegal = true
@@ -173,7 +185,7 @@ struct AuthScreen: View {
                         .padding(.vertical, 10)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!legalAcceptance.canContinue)
+                .disabled(!legalAcceptance.canContinue || vm.isLoading)
 
                 if !completingSignIn {
                     // Opened from the sign-up choice or "review": let the user go back.
@@ -188,6 +200,15 @@ struct AuthScreen: View {
             .padding(24)
         }
         .background(Color(.systemBackground))
+        .alert(languageService.phrase("Connexion impossible"), isPresented: showsAuthError) {
+            Button("OK", role: .cancel) { vm.error = nil }
+        } message: {
+            Text(languageService.localizedRuntimeMessage(vm.error ?? ""))
+        }
+    }
+
+    private var showsAuthError: Binding<Bool> {
+        Binding(get: { vm.error != nil }, set: { if !$0 { vm.error = nil } })
     }
 
     private var invitationBanner: some View {
@@ -421,9 +442,7 @@ struct AuthScreen: View {
                     UIAccessibility.post(notification: .announcement, argument: message)
                 }
             }
-            .alert(languageService.phrase(errorTitle(for: page)), isPresented: Binding(
-                get: { vm.error != nil }, set: { if !$0 { vm.error = nil } }
-            )) {
+            .alert(languageService.phrase(errorTitle(for: page)), isPresented: showsAuthError) {
                 Button("OK", role: .cancel) { vm.error = nil }
             } message: {
                 Text(languageService.localizedRuntimeMessage(vm.error ?? ""))
@@ -523,7 +542,10 @@ struct AuthScreen: View {
         case .signIn:
             performSignIn()
         case .signUp:
-            vm.signUp(hasAcceptedRequiredDocuments: acceptsRequiredDocuments, onSuccess: onSignedUp)
+            vm.signUp(hasAcceptedRequiredDocuments: acceptsRequiredDocuments) {
+                try await onSignedUp()
+                self.page = nil
+            }
         case .forgotPassword:
             vm.resetPassword()
         }
@@ -532,8 +554,10 @@ struct AuthScreen: View {
     private func performSignIn() {
         focusedField = nil
         vm.signIn(hasAcceptedRequiredDocuments: true) {
-            if DeviceLegalAcceptance.hasAcceptedCurrentVersion { try await onSignedIn() }
-            else {
+            if DeviceLegalAcceptance.hasAcceptedCurrentVersion {
+                try await onSignedIn()
+                page = nil
+            } else {
                 legalAcceptance = LegalAcceptanceDraft()
                 completingSignIn = true
                 page = nil
@@ -591,6 +615,7 @@ private enum LegalDocument: String, Identifiable {
             "By creating a Torpille account, you receive a personal, limited, revocable and non-transferable right to use the app in accordance with its features and these terms.",
             "You are responsible for keeping your credentials confidential, for the accuracy of your profile and for activity performed through your account. You must not bypass app protections, disrupt the service or use Torpille unlawfully.",
             "You remain responsible for content you publish and confirm that you have the rights required to share it. You grant Torpille the technical rights necessary to host, display and moderate that content within the app.",
+            "Sound of Memories: if you allow it for a Memory, you grant other Torpille users a free, non-exclusive licence to reuse its sound (up to 15 seconds) in their own torpilles within the app. Only allow it for sounds you own: no commercial music or sound you did not create. You can withdraw this permission at any time; the sound is then no longer offered, but content already created with it remains. Report any infringement with the “Copyright” reason.",
             "Torpille may remove content, restrict features, suspend or close an account that violates these EULA rules, the law or another person's rights. You may stop using the service and request account deletion in the app settings.",
             "Torpille does not allow objectionable content or abusive behavior. Explicit sexual content, child exploitation, harassment, threats, hate speech, violence, impersonation, spam and unlawful use are prohibited.",
             "You must respect other users. Do not intimidate, target or humiliate anyone, publish private information without permission, or encourage dangerous behavior.",
@@ -604,6 +629,7 @@ private enum LegalDocument: String, Identifiable {
             "Al crear una cuenta de Torpille, recibes un derecho personal, limitado, revocable e intransferible para usar la aplicación de acuerdo con sus funciones y estas condiciones.",
             "Eres responsable de mantener la confidencialidad de tus credenciales, de la exactitud de tu perfil y de la actividad realizada desde tu cuenta. No debes eludir las protecciones, perturbar el servicio ni usar Torpille ilegalmente.",
             "Sigues siendo responsable del contenido que publicas y confirmas que tienes los derechos necesarios para compartirlo. Concedes a Torpille los derechos técnicos necesarios para alojarlo, mostrarlo y moderarlo.",
+            "Sonido de las Memories: si lo permites para una Memory, concedes a los demás usuarios de Torpille una licencia gratuita y no exclusiva para reutilizar su sonido (hasta 15 segundos) en sus propias torpilles dentro de la aplicación. Permítelo solo con sonidos que te pertenezcan: nada de música comercial ni sonidos que no hayas creado. Puedes retirar este permiso en cualquier momento; el sonido deja de ofrecerse, pero el contenido ya creado con él se mantiene. Denuncia cualquier infracción con el motivo «Derechos de autor».",
             "Torpille puede retirar contenido, limitar funciones, suspender o cerrar una cuenta que infrinja este acuerdo, las reglas, la ley o los derechos de terceros. Puedes dejar el servicio y solicitar la eliminación de tu cuenta en los ajustes.",
             "Torpille no permite contenido objetable ni conductas abusivas. Se prohíben el contenido sexual explícito, la explotación infantil, el acoso, las amenazas, el odio, la violencia, la suplantación, el spam y el uso ilegal.",
             "Debes respetar a los demás usuarios. No intimides, ataques ni humilles a nadie, no publiques información privada sin permiso ni fomentes conductas peligrosas.",
@@ -617,6 +643,7 @@ private enum LegalDocument: String, Identifiable {
             "Mit der Erstellung eines Torpille-Kontos erhältst du ein persönliches, beschränktes, widerrufliches und nicht übertragbares Recht, die App gemäß ihren Funktionen und diesen Bedingungen zu nutzen.",
             "Du bist für die Vertraulichkeit deiner Zugangsdaten, die Richtigkeit deines Profils und alle Aktivitäten über dein Konto verantwortlich. Schutzmaßnahmen dürfen nicht umgangen und der Dienst nicht gestört oder rechtswidrig genutzt werden.",
             "Für veröffentlichte Inhalte bleibst du verantwortlich und bestätigst, dass du die nötigen Rechte besitzt. Du gewährst Torpille die technischen Rechte, die zum Hosten, Anzeigen und Moderieren erforderlich sind.",
+            "Sound von Memories: Wenn du es für eine Memory erlaubst, räumst du anderen Torpille-Nutzern eine kostenlose, nicht exklusive Lizenz ein, ihren Sound (bis zu 15 Sekunden) in ihren eigenen Torpilles innerhalb der App zu verwenden. Erlaube es nur für Sounds, die dir gehören: keine kommerzielle Musik und keine Sounds, die du nicht selbst erstellt hast. Du kannst die Erlaubnis jederzeit widerrufen; der Sound wird dann nicht mehr angeboten, bereits erstellte Inhalte bleiben bestehen. Melde Verstöße mit dem Grund „Urheberrecht“.",
             "Torpille kann Inhalte entfernen, Funktionen einschränken und Konten sperren oder schließen, wenn diese EULA-Regeln, Gesetze oder Rechte Dritter verletzt werden.",
             "Torpille erlaubt keine anstößigen Inhalte oder missbräuchliches Verhalten. Explizit sexuelle Inhalte, Ausbeutung Minderjähriger, Belästigung, Drohungen, Hassrede, Gewalt, Identitätsmissbrauch, Spam und rechtswidrige Nutzung sind verboten.",
             "Respektiere andere Nutzer. Niemand darf eingeschüchtert, gezielt angegriffen oder gedemütigt werden. Private Informationen dürfen nicht ohne Erlaubnis veröffentlicht und gefährliches Verhalten nicht gefördert werden.",
@@ -630,6 +657,7 @@ private enum LegalDocument: String, Identifiable {
             "Creando un account Torpille, ricevi un diritto personale, limitato, revocabile e non trasferibile di usare l'app secondo le sue funzionalità e queste condizioni.",
             "Sei responsabile della riservatezza delle credenziali, dell'esattezza del profilo e delle attività svolte dal tuo account. Non devi aggirare le protezioni, disturbare il servizio o usare Torpille illegalmente.",
             "Resti responsabile dei contenuti pubblicati e confermi di avere i diritti necessari per condividerli. Concedi a Torpille i diritti tecnici necessari per ospitarli, mostrarli e moderarli.",
+            "Suono delle Memories: se lo consenti per una Memory, concedi agli altri utenti di Torpille una licenza gratuita e non esclusiva per riutilizzarne il suono (fino a 15 secondi) nelle proprie torpilles all’interno dell’app. Consentilo solo per suoni che ti appartengono: niente musica commerciale né suoni che non hai creato. Puoi revocare il permesso in qualsiasi momento; il suono non viene più proposto, ma i contenuti già creati restano. Segnala ogni violazione con il motivo «Diritto d’autore».",
             "Torpille può rimuovere contenuti, limitare funzioni, sospendere o chiudere account che violano questo accordo, le regole, la legge o i diritti altrui.",
             "Torpille non consente contenuti discutibili o comportamenti abusivi. Sono vietati contenuti sessuali espliciti, sfruttamento di minori, molestie, minacce, odio, violenza, furto d'identità, spam e usi illegali.",
             "Devi rispettare gli altri utenti. Non intimidire, prendere di mira o umiliare nessuno, non pubblicare informazioni private senza permesso e non incoraggiare comportamenti pericolosi.",
@@ -643,6 +671,7 @@ private enum LegalDocument: String, Identifiable {
             "Ao criar uma conta Torpille, você recebe um direito pessoal, limitado, revogável e intransferível de usar o app conforme seus recursos e estes termos.",
             "Você é responsável pela confidencialidade das credenciais, pela exatidão do perfil e pelas atividades realizadas na conta. Não deve contornar proteções, prejudicar o serviço nem usar o Torpille ilegalmente.",
             "Você continua responsável pelo conteúdo publicado e confirma possuir os direitos necessários para compartilhá-lo. Concede ao Torpille os direitos técnicos necessários para hospedá-lo, exibi-lo e moderá-lo.",
+            "Som das Memories: se você permitir para uma Memory, concede aos outros usuários do Torpille uma licença gratuita e não exclusiva para reutilizar o som dela (até 15 segundos) nas próprias torpilles dentro do app. Permita apenas para sons que pertencem a você: nada de música comercial nem sons que você não criou. Você pode retirar a permissão a qualquer momento; o som deixa de ser oferecido, mas o conteúdo já criado com ele permanece. Denuncie qualquer violação com o motivo “Direitos de autor”.",
             "O Torpille pode remover conteúdo, limitar recursos, suspender ou encerrar contas que violem este acordo, as regras, a lei ou direitos de terceiros.",
             "O Torpille não permite conteúdo impróprio nem comportamento abusivo. Conteúdo sexual explícito, exploração de menores, assédio, ameaças, ódio, violência, falsidade ideológica, spam e uso ilegal são proibidos.",
             "Respeite os outros usuários. Não intimide, persiga ou humilhe ninguém, não publique informações privadas sem permissão nem incentive comportamentos perigosos.",
@@ -656,6 +685,7 @@ private enum LegalDocument: String, Identifiable {
             "En créant un compte Torpille, tu obtiens un droit personnel, limité, révocable et non transférable d'utiliser l'application conformément à ses fonctionnalités et aux présentes conditions.",
             "Tu es responsable de la confidentialité de tes identifiants, de l'exactitude des informations de ton profil et de toute activité réalisée depuis ton compte. Tu ne dois pas contourner les protections, perturber le service ou utiliser Torpille à des fins illégales.",
             "Les contenus que tu publies restent sous ta responsabilité. Tu garantis disposer des droits nécessaires pour les partager et accordes à Torpille les droits techniques indispensables à leur hébergement, leur affichage et leur modération.",
+            "Son des Memories : si tu l'autorises pour une Memory, tu accordes aux autres utilisateurs de Torpille une licence gratuite et non exclusive pour réutiliser son son (15 secondes au maximum) dans leurs propres torpilles, à l'intérieur de l'application. Ne l'autorise que pour des sons qui t'appartiennent : pas de musique du commerce ni de son que tu n'as pas créé. Tu peux retirer cette autorisation à tout moment ; le son n'est alors plus proposé, mais les contenus déjà créés avec lui restent en ligne. Signale toute atteinte avec le motif « Droits d'auteur ».",
             "Torpille peut retirer un contenu, limiter une fonctionnalité, suspendre ou fermer un compte en cas de violation de ces règles EULA, de la loi ou des droits d'autrui.",
             "Torpille n'autorise aucun contenu répréhensible ni comportement abusif. Sont notamment interdits : les contenus sexuels explicites, l'exploitation de mineurs, le harcèlement, les menaces, les discours haineux, la violence, l'usurpation d'identité, le spam et toute utilisation illégale.",
             "Tu dois respecter les autres utilisateurs. Il est interdit d'intimider, de cibler ou d'humilier une personne, de publier ses informations privées sans autorisation ou d'encourager un comportement dangereux.",

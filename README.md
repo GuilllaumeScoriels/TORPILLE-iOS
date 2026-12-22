@@ -1,5 +1,7 @@
 # TORPILLE · iOS
 
+**Version 1.0.12 (build 24)**
+
 A native social application built with **Swift and SwiftUI**, featuring communities, multimedia messaging, and location sharing.
 
 [Android version](https://github.com/GuilllaumeScoriels/APK_TORPILLE) · [App Store listing](https://apps.apple.com/fr/app/torpille/id6761060711)

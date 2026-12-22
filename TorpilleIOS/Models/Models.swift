@@ -37,6 +37,10 @@ struct UserProfile: Codable, Identifiable {
     var isGhostMode: Bool = false
     var friendsCount: Int = 0
     var birthDate: Timestamp?
+    /// Jour et mois d'anniversaire « MM-dd », sans l'année (01/12/2026).
+    var birthdayMonthDay: String?
+    /// nil ou true : 🎂 affiché à côté du pseudo le jour de l'anniversaire.
+    var showsBirthday: Bool?
     var sex: ProfileSex?
     var city: String?
     var bio: String?
@@ -322,6 +326,10 @@ struct PublishedReel: Codable, Identifiable {
     var publishedAt: Timestamp?
     var moderationStatus: String?
     var reportCount: Int64?
+    /// Accord explicite de l'auteur pour que les autres utilisateurs réutilisent
+    /// le son de cette Memory sur leurs torpilles. Absent = pas d'accord.
+    var soundReusable: Bool?
+    var soundConsentAt: Timestamp?
 
     var stableId: String {
         if let id, !id.isEmpty {
@@ -329,6 +337,8 @@ struct PublishedReel: Codable, Identifiable {
         }
         return documentId ?? UUID().uuidString
     }
+
+    var allowsSoundReuse: Bool { soundReusable == true }
 
     var isQuarantined: Bool {
         moderationStatus != nil && moderationStatus != "visible"
@@ -353,7 +363,81 @@ struct PublishedReel: Codable, Identifiable {
         case publishedAt
         case moderationStatus
         case reportCount
+        case soundReusable
+        case soundConsentAt
     }
+}
+
+/// Une ligne du classement global calculé par le serveur (top 10 ou mon rang).
+struct GlobalLeaderboardEntry: Identifiable, Equatable {
+    let rank: Int
+    let uid: String
+    let pseudo: String
+    let photoUrl: String?
+    let profileIcon: String?
+    let xp: Int64
+    var id: String { uid }
+
+    init?(_ value: Any?) {
+        guard let dict = value as? [String: Any], let uid = dict["uid"] as? String, !uid.isEmpty else { return nil }
+        self.uid = uid
+        self.rank = (dict["rank"] as? NSNumber)?.intValue ?? 0
+        self.pseudo = dict["pseudo"] as? String ?? ""
+        self.photoUrl = dict["photoUrl"] as? String
+        self.profileIcon = dict["profileIcon"] as? String
+        self.xp = (dict["xp"] as? NSNumber)?.int64Value ?? 0
+    }
+}
+
+/// Réponse de la fonction serveur getGlobalLeaderboard.
+struct GlobalLeaderboardResult: Equatable {
+    var top: [GlobalLeaderboardEntry] = []
+    var me: GlobalLeaderboardEntry?
+    var totalPlayers: Int = 0
+}
+
+/// Son d'une Memory que son auteur a autorisé à réutiliser.
+struct MemorySound: Identifiable, Equatable {
+    let id: String
+    let authorUid: String
+    let authorPseudo: String
+    let videoUrl: String?
+    let videoPath: String?
+    let videoBucket: String?
+}
+
+/// Choix de l'utilisateur sur la réutilisation du son de ses Memories,
+/// retenu sur l'appareil : nil = jamais répondu.
+enum MemorySoundConsent {
+    private static func key(_ uid: String) -> String { "memorySoundsDefault.\(uid)" }
+
+    static func defaultChoice(uid: String) -> Bool? {
+        guard !uid.isEmpty, UserDefaults.standard.object(forKey: key(uid)) != nil else { return nil }
+        return UserDefaults.standard.bool(forKey: key(uid))
+    }
+
+    static func setDefaultChoice(_ value: Bool, uid: String) {
+        guard !uid.isEmpty else { return }
+        UserDefaults.standard.set(value, forKey: key(uid))
+    }
+
+    /// La question « toutes mes Memories ? » a déjà été posée sur cet appareil.
+    static func wasAsked(uid: String) -> Bool {
+        defaultChoice(uid: uid) != nil || UserDefaults.standard.bool(forKey: "memorySoundsAsked.\(uid)")
+    }
+
+    static func markAsked(uid: String) {
+        guard !uid.isEmpty else { return }
+        UserDefaults.standard.set(true, forKey: "memorySoundsAsked.\(uid)")
+    }
+}
+
+/// Fournit les sons des Memories à l'éditeur vidéo (VideoPicker), qui n'a pas
+/// accès aux repositories. Branché au démarrage de l'app.
+@MainActor
+enum MemorySoundLibrary {
+    static var loadSounds: (() async -> [MemorySound])?
+    static var resolveURL: ((MemorySound) async throws -> URL)?
 }
 
 enum ReportReason: String, Codable, CaseIterable, Identifiable {
@@ -364,6 +448,7 @@ enum ReportReason: String, Codable, CaseIterable, Identifiable {
     case hateSpeech
     case spam
     case unwantedContent
+    case copyright
     case other
 
     var id: String { rawValue }
@@ -377,6 +462,7 @@ enum ReportReason: String, Codable, CaseIterable, Identifiable {
         case .hateSpeech: return "Discours haineux"
         case .spam: return "Spam"
         case .unwantedContent: return "Contenu non désiré"
+        case .copyright: return "Droits d'auteur"
         case .other: return "Autre"
         }
     }
@@ -576,6 +662,12 @@ struct HomeAnnouncement: Identifiable {
 
     init?(id: String, data: [String: Any]) {
         guard data["published"] as? Bool == true else { return nil }
+        if let audience = data["platforms"] {
+            guard let platforms = audience as? [String],
+                  platforms.isEmpty || platforms.contains(where: {
+                      $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "ios"
+                  }) else { return nil }
+        }
         self.id = id
         title = String(((data["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
         body = String(((data["body"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(6000))
@@ -650,5 +742,37 @@ extension Member {
             if lhs.xpInCommunity != rhs.xpInCommunity { return lhs.xpInCommunity > rhs.xpInCommunity }
             return lhs.pseudo.localizedCaseInsensitiveCompare(rhs.pseudo) == .orderedAscending
         }
+    }
+}
+
+
+/// Anniversaires (01/12/2026). Le jour J est évalué dans le fuseau horaire de
+/// l'utilisateur connecté (celui qui regarde), pas de la personne fêtée.
+enum BirthdayCalendar {
+    /// « MM-dd » du jour choisi, dans le calendrier de la personne qui saisit sa date.
+    static func monthDay(from date: Date, calendar: Calendar = .current) -> String {
+        let parts = calendar.dateComponents([.month, .day], from: date)
+        return String(format: "%02d-%02d", parts.month ?? 1, parts.day ?? 1)
+    }
+
+    /// Anciennes dates sans « MM-dd » : même fuseau que la notification serveur.
+    static func legacyMonthDay(from date: Date) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Europe/Paris") ?? .current
+        return monthDay(from: date, calendar: calendar)
+    }
+
+    /// Vrai si « MM-dd » tombe aujourd'hui pour l'utilisateur connecté.
+    /// Le 29 février est fêté le 28 les années non bissextiles.
+    static func isToday(_ monthDay: String, now: Date = Date(), calendar: Calendar = .current) -> Bool {
+        let parts = monthDay.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 2 else { return false }
+        let today = calendar.dateComponents([.year, .month, .day], from: now)
+        if parts[0] == 2 && parts[1] == 29 {
+            let year = today.year ?? 2000
+            let isLeap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+            if !isLeap { return today.month == 2 && today.day == 28 }
+        }
+        return today.month == parts[0] && today.day == parts[1]
     }
 }

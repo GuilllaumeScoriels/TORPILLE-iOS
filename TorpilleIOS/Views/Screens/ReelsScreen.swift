@@ -53,6 +53,12 @@ struct ReelsScreen: View {
                             .buttonStyle(.plain)
                             .contextMenu {
                                 if vm.canDelete(reel) {
+                                    Button {
+                                        vm.setSoundReusable(reel, reusable: !reel.allowsSoundReuse)
+                                    } label: {
+                                        Label(languageService.phrase(reel.allowsSoundReuse ? "Ne plus partager le son" : "Autoriser la réutilisation du son"),
+                                              systemImage: reel.allowsSoundReuse ? "speaker.slash.fill" : "music.note")
+                                    }
                                     Button(role: .destructive) {
                                         vm.removeFromMemories(reel)
                                     } label: {
@@ -73,6 +79,20 @@ struct ReelsScreen: View {
                             }
 
                             if vm.canDelete(reel) {
+                                Toggle(isOn: Binding(
+                                    get: { reel.allowsSoundReuse },
+                                    set: { vm.setSoundReusable(reel, reusable: $0) }
+                                )) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Label(languageService.phrase("Son réutilisable"), systemImage: "music.note")
+                                            .font(.footnote.weight(.semibold))
+                                        Text(languageService.phrase("Les autres membres peuvent utiliser le son de cette Memory sur leurs torpilles."))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .accessibilityIdentifier("reels.soundReusable")
+
                                 Button(role: .destructive) {
                                     vm.removeFromMemories(reel)
                                 } label: {
@@ -149,6 +169,23 @@ struct ReelsScreen: View {
             onBack?()
         }
         .onAppear { vm.start() }
+        .confirmationDialog(
+            languageService.phrase("Partager le son de tes Memories ?"),
+            isPresented: $vm.showsSoundConsentPrompt,
+            titleVisibility: .visible
+        ) {
+            Button(languageService.phrase("Oui, pour toutes mes Memories")) {
+                vm.answerSoundConsentForAll(true)
+            }
+            Button(languageService.phrase("Choisir une par une")) {
+                vm.chooseSoundConsentOneByOne()
+            }
+            Button(languageService.phrase("Non, ne pas partager")) {
+                vm.answerSoundConsentForAll(false)
+            }
+        } message: {
+            Text(languageService.phrase("Nouveau : les autres membres peuvent ajouter le son d’une Memory à leurs torpilles, seulement si son auteur l’autorise. Tu peux changer d’avis à tout moment pour chaque Memory. Ne partage que des sons qui t’appartiennent (pas de musique du commerce)."))
+        }
         .sheet(item: Binding(get: {
             playbackURL.map { PlaybackContainer(url: $0, mediaType: .video, title: playbackTitle, sender: nil, tagX: nil, tagY: nil) }
         }, set: { newValue in

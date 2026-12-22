@@ -232,6 +232,7 @@ final class AppLanguageService: ObservableObject {
     @Published var language: AppLanguage {
         didSet {
             UserDefaults.standard.set(language.rawValue, forKey: storageKey)
+            syncSystemLanguageOverride()
         }
     }
 
@@ -240,14 +241,94 @@ final class AppLanguageService: ObservableObject {
 
     /// Langue supplémentaire choisie (nil pour les 6 langues historiques).
     @Published var extraLanguage: ExtraLanguage? {
-        didSet { UserDefaults.standard.set(extraLanguage?.rawValue, forKey: Self.extraStorageKey) }
+        didSet {
+            UserDefaults.standard.set(extraLanguage?.rawValue, forKey: Self.extraStorageKey)
+            syncSystemLanguageOverride()
+        }
     }
+
+    /// Langue retenue pour « System » : celle de l’iPhone (ou celle choisie pour Torpille
+    /// dans Réglages iOS), parmi les langues proposées par l’app ; anglais sinon.
+    /// iOS redémarre l’app quand la langue de l’appareil change, une valeur fixe suffit.
+    private let systemChoice: LanguageChoice = AppLanguageService.resolveSystemChoice()
+
+    private static let appleLanguagesKey = "AppleLanguages"
+    private static let appleLanguagesOverrideKey = "torpille.appleLanguagesOverride"
 
     init() {
         let stored = UserDefaults.standard.string(forKey: storageKey)
         language = AppLanguage(rawValue: stored ?? "") ?? .system
         extraLanguage = ExtraLanguage(rawValue: UserDefaults.standard.string(forKey: Self.extraStorageKey) ?? "")
         if extraLanguage != nil { language = .english }
+        syncSystemLanguageOverride()
+    }
+
+    /// Langue supplémentaire réellement utilisée (choisie, ou déduite de l’appareil en mode « System »).
+    var resolvedExtraLanguage: ExtraLanguage? {
+        if let extraLanguage { return extraLanguage }
+        if language == .system, case .extra(let extra) = systemChoice { return extra }
+        return nil
+    }
+
+    /// Aligne les textes affichés par iOS lui-même (mot de passe fort suggéré, menus
+    /// système…) sur la langue choisie dans Torpille. iOS lit ce réglage au lancement :
+    /// après un changement manuel de langue, il s’applique à la prochaine ouverture.
+    private func syncSystemLanguageOverride() {
+        let defaults = UserDefaults.standard
+        if language == .system && extraLanguage == nil {
+            if defaults.string(forKey: Self.appleLanguagesOverrideKey) != nil {
+                defaults.removeObject(forKey: Self.appleLanguagesKey)
+                defaults.removeObject(forKey: Self.appleLanguagesOverrideKey)
+            }
+            return
+        }
+        let code = languageCode
+        defaults.set([code], forKey: Self.appleLanguagesKey)
+        defaults.set(code, forKey: Self.appleLanguagesOverrideKey)
+    }
+
+    /// Langues préférées de l’utilisateur, sans le réglage écrit par Torpille elle-même.
+    nonisolated private static func systemPreferredLanguages() -> [String] {
+        let defaults = UserDefaults.standard
+        let writtenByTorpille: [String] = defaults.string(forKey: appleLanguagesOverrideKey).map { [$0] } ?? []
+        if let bundleID = Bundle.main.bundleIdentifier,
+           let appLanguages = defaults.persistentDomain(forName: bundleID)?[appleLanguagesKey] as? [String],
+           !appLanguages.isEmpty,
+           appLanguages != writtenByTorpille {
+            // Langue choisie pour Torpille dans Réglages iOS > Torpille > Langue.
+            return appLanguages
+        }
+        if let deviceLanguages = CFPreferencesCopyValue(
+            appleLanguagesKey as CFString,
+            kCFPreferencesAnyApplication,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost
+        ) as? [String], !deviceLanguages.isEmpty {
+            return deviceLanguages
+        }
+        return Locale.preferredLanguages
+    }
+
+    nonisolated private static func resolveSystemChoice() -> LanguageChoice {
+        for preferred in systemPreferredLanguages() {
+            if let choice = supportedChoice(forLanguageCode: preferred) {
+                return choice
+            }
+        }
+        return .base(.english)
+    }
+
+    /// « pt-BR » → portugais, « nb-NO » / « no » → norvégien, « sr-Latn-RS » → serbe…
+    nonisolated private static func supportedChoice(forLanguageCode code: String) -> LanguageChoice? {
+        var base = code.lowercased().split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init) ?? ""
+        if base == "no" || base == "nn" { base = "nb" }
+        if let app = AppLanguage.allCases.first(where: { $0 != .system && $0.localeIdentifier == base }) {
+            return .base(app)
+        }
+        if let extra = ExtraLanguage(rawValue: base) {
+            return .extra(extra)
+        }
+        return nil
     }
 
     /// Choix affiché dans les menus de langue.
@@ -267,13 +348,14 @@ final class AppLanguageService: ObservableObject {
 
     /// Code de langue réel (fr, en, pl, uk…), pour Firebase, les liens et la traduction.
     var languageCode: String {
-        extraLanguage?.code ?? effectiveLanguage.localeIdentifier
+        resolvedExtraLanguage?.code ?? effectiveLanguage.localeIdentifier
     }
 
     var effectiveLanguage: AppLanguage {
         switch language {
         case .system:
-            return .french
+            if case .base(let base) = systemChoice { return base }
+            return .english
         default:
             return language
         }
@@ -288,7 +370,7 @@ final class AppLanguageService: ObservableObject {
     }
 
     func text(_ key: AppTextKey) -> String {
-        if let extraLanguage, let translated = ExtraTranslations.text(key, in: extraLanguage) {
+        if let extraLanguage = resolvedExtraLanguage, let translated = ExtraTranslations.text(key, in: extraLanguage) {
             return translated
         }
         switch effectiveLanguage {
@@ -308,7 +390,7 @@ final class AppLanguageService: ObservableObject {
     }
 
     func phrase(_ frenchText: String) -> String {
-        if let extraLanguage, let translated = ExtraTranslations.phrase(frenchText, in: extraLanguage) {
+        if let extraLanguage = resolvedExtraLanguage, let translated = ExtraTranslations.phrase(frenchText, in: extraLanguage) {
             return translated
         }
         guard effectiveLanguage != .french && effectiveLanguage != .system else {
@@ -341,6 +423,8 @@ final class AppLanguageService: ObservableObject {
         guard effectiveLanguage != .french && effectiveLanguage != .system else { return message }
 
         let exact: [String: [AppLanguage: String]] = [
+            "Mot de passe incorrect. Vérifie-le ou réinitialise-le.": [.english: "Incorrect password. Check it or reset it.", .spanish: "Contraseña incorrecta. Revísala o restablécela.", .german: "Falsches Passwort. Überprüfe es oder setze es zurück.", .italian: "Password errata. Controllala o reimpostala.", .portuguese: "Senha incorreta. Confira ou redefina a senha."],
+            "Adresse e-mail ou mot de passe incorrect. Vérifie l’adresse saisie ou réinitialise ton mot de passe.": [.english: "Incorrect email address or password. Check the address or reset your password.", .spanish: "Correo electrónico o contraseña incorrectos. Revisa la dirección o restablece tu contraseña.", .german: "E-Mail-Adresse oder Passwort falsch. Überprüfe die Adresse oder setze dein Passwort zurück.", .italian: "Indirizzo e-mail o password errati. Controlla l’indirizzo o reimposta la password.", .portuguese: "Endereço de e-mail ou senha incorretos. Confira o endereço ou redefina sua senha."],
             "Photo enregistrée dans Photos.": [.english: "Photo saved to Photos.", .spanish: "Foto guardada en Fotos.", .german: "Foto in Fotos gesichert.", .italian: "Foto salvata in Foto.", .portuguese: "Foto salva em Fotos."],
             "Vidéo enregistrée dans Photos.": [.english: "Video saved to Photos.", .spanish: "Vídeo guardado en Fotos.", .german: "Video in Fotos gesichert.", .italian: "Video salvato in Foto.", .portuguese: "Vídeo salvo em Fotos."],
             "Autorise Torpille à ajouter des photos dans Réglages > Torpille > Photos.": [.english: "Allow Torpille to add photos in Settings > Torpille > Photos.", .spanish: "Permite que Torpille añada fotos en Ajustes > Torpille > Fotos.", .german: "Erlaube Torpille unter Einstellungen > Torpille > Fotos, Fotos hinzuzufügen.", .italian: "Consenti a Torpille di aggiungere foto in Impostazioni > Torpille > Foto.", .portuguese: "Permita que o Torpille adicione fotos em Ajustes > Torpille > Fotos."],
@@ -1243,6 +1327,52 @@ final class AppLanguageService: ObservableObject {
         "Boum": [.english: "Boom", .spanish: "Bum", .german: "Bumm", .italian: "Bum", .portuguese: "Bum"],
         "Début": [.english: "Start", .spanish: "Inicio", .german: "Anfang", .italian: "Inizio", .portuguese: "Início"],
         "Fin": [.english: "End", .spanish: "Fin", .german: "Ende", .italian: "Fine", .portuguese: "Fim"],
+        // Sons des Memories (01/12/2026)
+        "Sons des Memories": [.english: "Memories sounds", .spanish: "Sonidos de Memories", .german: "Sounds aus Memories", .italian: "Suoni delle Memories", .portuguese: "Sons das Memories"],
+        "Son de": [.english: "Sound by", .spanish: "Sonido de", .german: "Sound von", .italian: "Suono di", .portuguese: "Som de"],
+        "Impossible de charger ce son. Réessaie.": [.english: "Couldn’t load this sound. Try again.", .spanish: "No se pudo cargar este sonido. Inténtalo de nuevo.", .german: "Dieser Sound konnte nicht geladen werden. Versuche es erneut.", .italian: "Impossibile caricare questo suono. Riprova.", .portuguese: "Não foi possível carregar este som. Tenta novamente."],
+        "Son réutilisable": [.english: "Reusable sound", .spanish: "Sonido reutilizable", .german: "Sound wiederverwendbar", .italian: "Suono riutilizzabile", .portuguese: "Som reutilizável"],
+        "Les autres membres peuvent utiliser le son de cette Memory sur leurs torpilles.": [.english: "Other members can use this Memory’s sound on their torpilles.", .spanish: "Los demás miembros pueden usar el sonido de esta Memory en sus torpilles.", .german: "Andere Mitglieder können den Sound dieser Memory für ihre Torpilles verwenden.", .italian: "Gli altri membri possono usare il suono di questa Memory nelle loro torpilles.", .portuguese: "Os outros membros podem usar o som desta Memory nas suas torpilles."],
+        "Autoriser la réutilisation du son": [.english: "Allow sound reuse", .spanish: "Permitir reutilizar el sonido", .german: "Wiederverwendung des Sounds erlauben", .italian: "Consenti il riutilizzo del suono", .portuguese: "Permitir reutilizar o som"],
+        "Ne plus partager le son": [.english: "Stop sharing the sound", .spanish: "Dejar de compartir el sonido", .german: "Sound nicht mehr teilen", .italian: "Smetti di condividere il suono", .portuguese: "Deixar de partilhar o som"],
+        "Partager le son de tes Memories ?": [.english: "Share the sound of your Memories?", .spanish: "¿Compartir el sonido de tus Memories?", .german: "Den Sound deiner Memories teilen?", .italian: "Condividere il suono delle tue Memories?", .portuguese: "Partilhar o som das tuas Memories?"],
+        "Oui, pour toutes mes Memories": [.english: "Yes, for all my Memories", .spanish: "Sí, para todas mis Memories", .german: "Ja, für alle meine Memories", .italian: "Sì, per tutte le mie Memories", .portuguese: "Sim, para todas as minhas Memories"],
+        "Choisir une par une": [.english: "Choose one by one", .spanish: "Elegir una por una", .german: "Einzeln auswählen", .italian: "Scegli una per una", .portuguese: "Escolher uma a uma"],
+        "Non, ne pas partager": [.english: "No, don’t share", .spanish: "No, no compartir", .german: "Nein, nicht teilen", .italian: "No, non condividere", .portuguese: "Não, não partilhar"],
+        "Nouveau : les autres membres peuvent ajouter le son d’une Memory à leurs torpilles, seulement si son auteur l’autorise. Tu peux changer d’avis à tout moment pour chaque Memory. Ne partage que des sons qui t’appartiennent (pas de musique du commerce).": [.english: "New: other members can add a Memory’s sound to their torpilles, but only if its author allows it. You can change your mind at any time for each Memory. Only share sounds that belong to you (no commercial music).", .spanish: "Novedad: los demás miembros pueden añadir el sonido de una Memory a sus torpilles, solo si su autor lo permite. Puedes cambiar de opinión en cualquier momento para cada Memory. Comparte solo sonidos que te pertenezcan (nada de música comercial).", .german: "Neu: Andere Mitglieder können den Sound einer Memory zu ihren Torpilles hinzufügen, aber nur, wenn der Autor es erlaubt. Du kannst deine Wahl für jede Memory jederzeit ändern. Teile nur Sounds, die dir gehören (keine kommerzielle Musik).", .italian: "Novità: gli altri membri possono aggiungere il suono di una Memory alle loro torpilles, solo se l’autore lo consente. Puoi cambiare idea in qualsiasi momento per ogni Memory. Condividi solo suoni che ti appartengono (niente musica commerciale).", .portuguese: "Novidade: os outros membros podem adicionar o som de uma Memory às suas torpilles, apenas se o autor o permitir. Podes mudar de ideias a qualquer momento para cada Memory. Partilha apenas sons que te pertencem (sem música comercial)."],
+        "Le son de tes Memories peut être réutilisé par les autres membres.": [.english: "Other members can now reuse the sound of your Memories.", .spanish: "Los demás miembros pueden reutilizar el sonido de tus Memories.", .german: "Andere Mitglieder können den Sound deiner Memories jetzt wiederverwenden.", .italian: "Gli altri membri possono riutilizzare il suono delle tue Memories.", .portuguese: "Os outros membros podem reutilizar o som das tuas Memories."],
+        "Le son de tes Memories ne sera pas réutilisé.": [.english: "The sound of your Memories won’t be reused.", .spanish: "El sonido de tus Memories no se reutilizará.", .german: "Der Sound deiner Memories wird nicht wiederverwendet.", .italian: "Il suono delle tue Memories non sarà riutilizzato.", .portuguese: "O som das tuas Memories não será reutilizado."],
+        "Choisis pour chaque Memory avec le bouton « Son réutilisable ».": [.english: "Choose for each Memory with the “Reusable sound” switch.", .spanish: "Elige para cada Memory con el interruptor «Sonido reutilizable».", .german: "Wähle für jede Memory mit dem Schalter „Sound wiederverwendbar“.", .italian: "Scegli per ogni Memory con l’interruttore «Suono riutilizzabile».", .portuguese: "Escolhe para cada Memory com o botão «Som reutilizável»."],
+        "Le son de cette Memory peut être réutilisé.": [.english: "This Memory’s sound can now be reused.", .spanish: "El sonido de esta Memory se puede reutilizar.", .german: "Der Sound dieser Memory kann jetzt wiederverwendet werden.", .italian: "Il suono di questa Memory può essere riutilizzato.", .portuguese: "O som desta Memory pode ser reutilizado."],
+        "Le son de cette Memory n'est plus réutilisable.": [.english: "This Memory’s sound can no longer be reused.", .spanish: "El sonido de esta Memory ya no se puede reutilizar.", .german: "Der Sound dieser Memory ist nicht mehr wiederverwendbar.", .italian: "Il suono di questa Memory non è più riutilizzabile.", .portuguese: "O som desta Memory já não é reutilizável."],
+        "Seul l'auteur peut modifier cette Memory.": [.english: "Only the author can change this Memory.", .spanish: "Solo el autor puede modificar esta Memory.", .german: "Nur der Autor kann diese Memory ändern.", .italian: "Solo l’autore può modificare questa Memory.", .portuguese: "Só o autor pode alterar esta Memory."],
+        "Droits d'auteur": [.english: "Copyright", .spanish: "Derechos de autor", .german: "Urheberrecht", .italian: "Diritto d’autore", .portuguese: "Direitos de autor"],
+        // Position automatique et mode fantôme réciproque (01/12/2026)
+        "Pas maintenant": [.english: "Not now", .spanish: "Ahora no", .german: "Nicht jetzt", .italian: "Non ora", .portuguese: "Agora não"],
+        "En mode fantôme, tu ne vois plus la position des autres.": [.english: "In ghost mode, you can’t see other people’s locations.", .spanish: "En modo fantasma, no ves la ubicación de los demás.", .german: "Im Geistermodus siehst du die Standorte der anderen nicht.", .italian: "In modalità fantasma non vedi la posizione degli altri.", .portuguese: "No modo fantasma, não vês a localização dos outros."],
+        "Quand le partage est activé, ta position se met à jour toute seule quand Torpille est ouverte, et tu vois celle des membres de tes communautés. En mode fantôme, ta position est cachée et tu ne vois plus celle des autres. Tu peux changer d’avis à tout moment depuis la carte.": [.english: "When sharing is on, your location updates automatically while Torpille is open, and you can see the members of your communities. In ghost mode, your location is hidden and you can’t see anyone else’s. You can change your mind at any time from the map.", .spanish: "Con el uso compartido activado, tu ubicación se actualiza sola mientras Torpille está abierta y ves la de los miembros de tus comunidades. En modo fantasma, tu ubicación se oculta y no ves la de los demás. Puedes cambiar de opinión en cualquier momento desde el mapa.", .german: "Wenn das Teilen aktiv ist, wird dein Standort automatisch aktualisiert, solange Torpille geöffnet ist, und du siehst die Mitglieder deiner Communities. Im Geistermodus ist dein Standort verborgen und du siehst die Standorte der anderen nicht. Du kannst das jederzeit auf der Karte ändern.", .italian: "Con la condivisione attiva, la tua posizione si aggiorna da sola mentre Torpille è aperta e vedi quella dei membri delle tue community. In modalità fantasma la tua posizione è nascosta e non vedi quella degli altri. Puoi cambiare idea in qualsiasi momento dalla mappa.", .portuguese: "Com a partilha ativada, a tua localização atualiza-se sozinha enquanto o Torpille está aberto e vês a dos membros das tuas comunidades. No modo fantasma, a tua localização fica oculta e não vês a dos outros. Podes mudar de ideias a qualquer momento no mapa."],
+        // Photo de profil : recadrer ou changer (01/12/2026)
+        "Recadrer": [.english: "Crop", .spanish: "Recortar", .german: "Zuschneiden", .italian: "Ritaglia", .portuguese: "Recortar"],
+        "Ajouter une photo": [.english: "Add a photo", .spanish: "Añadir una foto", .german: "Foto hinzufügen", .italian: "Aggiungi una foto", .portuguese: "Adicionar uma foto"],
+        "Changer la photo": [.english: "Change photo", .spanish: "Cambiar la foto", .german: "Foto ändern", .italian: "Cambia foto", .portuguese: "Mudar a foto"],
+        "Déplace et zoome pour recadrer": [.english: "Move and zoom to crop", .spanish: "Mueve y amplía para recortar", .german: "Verschieben und zoomen zum Zuschneiden", .italian: "Sposta e ingrandisci per ritagliare", .portuguese: "Move e amplia para recortar"],
+        "Afficher 🎂 à côté de mon pseudo le jour de mon anniversaire": [.english: "Show 🎂 next to my username on my birthday", .spanish: "Mostrar 🎂 junto a mi nombre de usuario el día de mi cumpleaños", .german: "An meinem Geburtstag 🎂 neben meinem Nutzernamen anzeigen", .italian: "Mostra 🎂 accanto al mio nome utente il giorno del mio compleanno", .portuguese: "Mostrar 🎂 ao lado do meu nome de utilizador no dia do meu aniversário"],
+        // Chercher une bière (01/12/2026)
+        "Chercher une bière": [.english: "Find a beer", .spanish: "Buscar una cerveza", .german: "Bier finden", .italian: "Cerca una birra", .portuguese: "Procurar uma cerveja"],
+        "Le plus proche": [.english: "Closest", .spanish: "El más cercano", .german: "Am nächsten", .italian: "Il più vicino", .portuguese: "O mais próximo"],
+        "Y aller": [.english: "Go", .spanish: "Ir", .german: "Hingehen", .italian: "Vai", .portuguese: "Ir"],
+        "Supermarché": [.english: "Supermarket", .spanish: "Supermercado", .german: "Supermarkt", .italian: "Supermercato", .portuguese: "Supermercado"],
+        "Brasserie": [.english: "Brewery", .spanish: "Cervecería", .german: "Brauerei", .italian: "Birrificio", .portuguese: "Cervejaria"],
+        "Bar": [.english: "Bar", .spanish: "Bar", .german: "Bar", .italian: "Bar", .portuguese: "Bar"],
+        "Aucun bar ni supermarché trouvé près de toi.": [.english: "No bar or supermarket found near you.", .spanish: "No se ha encontrado ningún bar ni supermercado cerca de ti.", .german: "Keine Bar und kein Supermarkt in deiner Nähe gefunden.", .italian: "Nessun bar o supermercato trovato vicino a te.", .portuguese: "Nenhum bar ou supermercado encontrado perto de ti."],
+        "Torpille ne connaît pas les horaires d’ouverture : vérifie-les sur la fiche du lieu dans Plans. La vente d’alcool peut aussi être limitée selon l’heure et l’endroit.": [.english: "Torpille doesn’t know opening hours: check them on the place’s page in Maps. Alcohol sales may also be restricted depending on the time and place.", .spanish: "Torpille no conoce los horarios de apertura: compruébalos en la ficha del lugar en Mapas. La venta de alcohol también puede estar limitada según la hora y el lugar.", .german: "Torpille kennt die Öffnungszeiten nicht: Prüfe sie auf der Seite des Orts in Karten. Der Alkoholverkauf kann je nach Uhrzeit und Ort eingeschränkt sein.", .italian: "Torpille non conosce gli orari di apertura: controllali nella scheda del luogo in Mappe. La vendita di alcolici può essere limitata in base all’ora e al luogo.", .portuguese: "O Torpille não conhece os horários de funcionamento: confirma-os na ficha do local em Mapas. A venda de álcool também pode ser limitada conforme a hora e o local."],
+        "L’abus d’alcool est dangereux pour la santé, à consommer avec modération.": [.english: "Excessive drinking is dangerous to your health. Drink responsibly.", .spanish: "El abuso del alcohol es peligroso para la salud. Consúmelo con moderación.", .german: "Übermäßiger Alkoholkonsum gefährdet die Gesundheit. Bitte in Maßen genießen.", .italian: "L’abuso di alcol è pericoloso per la salute. Bevi responsabilmente.", .portuguese: "O abuso de álcool é perigoso para a saúde. Consome com moderação."],
+        // Classement global : top 10 et mon rang (01/12/2026)
+        "Top 10 des torpilleurs": [.english: "Top 10 torpilleurs", .spanish: "Top 10 de torpilleurs", .german: "Top 10 der Torpilleurs", .italian: "Top 10 dei torpilleur", .portuguese: "Top 10 dos torpilleurs"],
+        "Ton classement": [.english: "Your ranking", .spanish: "Tu clasificación", .german: "Deine Platzierung", .italian: "La tua posizione", .portuguese: "A tua classificação"],
+        "Rang": [.english: "Rank", .spanish: "Puesto", .german: "Platz", .italian: "Posizione", .portuguese: "Posição"],
+        "toi": [.english: "you", .spanish: "tú", .german: "du", .italian: "tu", .portuguese: "tu"],
+        "Seuls le top 10 et ton propre rang sont visibles.": [.english: "Only the top 10 and your own rank are visible.", .spanish: "Solo se ven el top 10 y tu propio puesto.", .german: "Nur die Top 10 und deine eigene Platzierung sind sichtbar.", .italian: "Sono visibili solo la top 10 e la tua posizione.", .portuguese: "Só o top 10 e a tua posição são visíveis."],
     ]
 
     private static let cameraPhrases: [String: [AppLanguage: String]] = [

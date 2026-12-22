@@ -202,6 +202,15 @@ final class PrivacyPolicyLinkTests: XCTestCase {
 }
 
 final class HomeAnnouncementTests: XCTestCase {
+    func testPlatformTargetingHidesAndroidOnlyAnnouncementsOnIOS() {
+        let data: [String: Any] = ["published": true, "title": "News"]
+        for platforms in [["android"], ["ios"], ["android", "ios"], []] {
+            let item = HomeAnnouncement(id: "news", data: data.merging(["platforms": platforms]) { _, new in new })
+            XCTAssertEqual(item != nil, platforms.isEmpty || platforms.contains("ios"))
+        }
+        XCTAssertNil(HomeAnnouncement(id: "news", data: data.merging(["platforms": "android"]) { _, new in new }))
+    }
+
     func testDraftAndEmptyAnnouncementsAreHidden() {
         XCTAssertNil(HomeAnnouncement(id: "draft", data: ["published": false, "title": "Draft"]))
         XCTAssertNil(HomeAnnouncement(id: "empty", data: ["published": true, "body": "  "]))

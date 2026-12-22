@@ -68,6 +68,10 @@ final class TorpilleAppDelegate: NSObject, UIApplicationDelegate, MessagingDeleg
         if FirebaseApp.app() != nil {
             let env = AppEnvironment()
             environment = env
+            // Sons des Memories proposés dans l'éditeur vidéo.
+            let repository = env.communityRepository
+            MemorySoundLibrary.loadSounds = { await repository.reusableMemorySounds() }
+            MemorySoundLibrary.resolveURL = { sound in try await repository.playbackURL(for: sound) }
             Messaging.messaging().delegate = self
         }
         launchCompleted = true
@@ -137,8 +141,8 @@ struct TorpilleIOSApp: App {
 
         let tabBarAppearance = UITabBarAppearance()
         tabBarAppearance.configureWithOpaqueBackground()
-        tabBarAppearance.backgroundColor = .white
-        tabBarAppearance.shadowColor = UIColor.black.withAlphaComponent(0.08)
+        tabBarAppearance.backgroundColor = .systemBackground
+        tabBarAppearance.shadowColor = .separator
         UITabBar.appearance().standardAppearance = tabBarAppearance
         if #available(iOS 15.0, *) {
             UITabBar.appearance().scrollEdgeAppearance = tabBarAppearance
@@ -148,8 +152,8 @@ struct TorpilleIOSApp: App {
 
     var body: some Scene {
         WindowGroup {
+            // Suit le thème de l'appareil (clair ou sombre), comme Instagram.
             AppStartupView(appDelegate: appDelegate)
-                .preferredColorScheme(ColorScheme.light)
         }
     }
 }

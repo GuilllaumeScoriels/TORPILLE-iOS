@@ -1836,6 +1836,11 @@ private struct TemporaryImageFile: Transferable {
 // Légalité : aucun morceau commercial. Les sons proposés sont composés et
 // synthétisés par l’app elle-même (code Torpille, aucune œuvre de tiers), et
 // l’utilisateur peut enregistrer son propre son au micro.
+//
+// Sons des Memories (01/12/2026) : l’éditeur propose aussi le son des Memories
+// dont l’auteur a explicitement autorisé la réutilisation (champ
+// `soundReusable` du document reels/{id}). Sans cet accord, aucun son n’est
+// proposé. Le son est extrait de la vidéo sur l’appareil (15 s au maximum).
 
 /// Textes de l’éditeur, traduits une fois à l’ouverture.
 struct MediaEditorTexts {
@@ -1855,6 +1860,9 @@ struct MediaEditorTexts {
     let micPermission: String
     let start: String
     let end: String
+    let memorySounds: String
+    let soundBy: String
+    let memorySoundFailed: String
     let soundNames: [SynthSound.ID: String]
 
     init(localize: (String) -> String) {
@@ -1874,6 +1882,9 @@ struct MediaEditorTexts {
         micPermission = localize("Autorise le microphone dans les Réglages pour enregistrer un son.")
         start = localize("Début")
         end = localize("Fin")
+        memorySounds = localize("Sons des Memories")
+        soundBy = localize("Son de")
+        memorySoundFailed = localize("Impossible de charger ce son. Réessaie.")
         var names: [SynthSound.ID: String] = [:]
         for sound in SynthSound.all { names[sound.id] = localize(sound.frenchName) }
         soundNames = names
@@ -2211,7 +2222,7 @@ private extension UIImage {
 /// Écran d’édition affiché juste après la capture.
 @MainActor
 final class MediaEditorModel: ObservableObject {
-    enum SoundChoice: Equatable { case none, synth(SynthSound.ID), recorded }
+    enum SoundChoice: Equatable { case none, synth(SynthSound.ID), recorded, memory(String) }
 
     let sourceURL: URL
     let isPhoto: Bool
@@ -2227,6 +2238,9 @@ final class MediaEditorModel: ObservableObject {
     @Published var isExporting = false
     @Published var errorText: String?
     @Published var photo: UIImage?
+    @Published var memorySounds: [MemorySound] = []
+    @Published var loadingMemorySoundId: String?
+    private var memorySoundURLs: [String: URL] = [:]
     var startLabel = "Début"
     var endLabel = "Fin"
 
@@ -2243,6 +2257,12 @@ final class MediaEditorModel: ObservableObject {
 
     func load() async {
         configureAudioSession(recording: false)
+        if let loader = MemorySoundLibrary.loadSounds {
+            Task { [weak self] in
+                let sounds = await loader()
+                self?.memorySounds = sounds
+            }
+        }
         if isPhoto {
             photo = UIImage(contentsOfFile: sourceURL.path)
             return
@@ -2303,12 +2323,38 @@ final class MediaEditorModel: ObservableObject {
         case .none: url = nil
         case .synth(let id): url = try? await SoundSynth.fileURL(for: id)
         case .recorded: url = recordedURL
+        case .memory(let id): url = memorySoundURLs[id]
         }
         guard sound == choice, let url, let newPlayer = try? AVAudioPlayer(contentsOf: url) else { restartPreview(); return }
         newPlayer.numberOfLoops = -1
         newPlayer.volume = soundVolume
         soundPlayer = newPlayer
         restartPreview()
+    }
+
+    /// Télécharge la Memory, en extrait le son puis le sélectionne.
+    func selectMemorySound(_ memorySound: MemorySound, failed: @escaping () -> Void) async {
+        if memorySoundURLs[memorySound.id] != nil {
+            await select(.memory(memorySound.id))
+            return
+        }
+        guard loadingMemorySoundId == nil, let resolve = MemorySoundLibrary.resolveURL else { return }
+        loadingMemorySoundId = memorySound.id
+        defer { loadingMemorySoundId = nil }
+        do {
+            let remote = try await resolve(memorySound)
+            let audio = try await MemorySoundExtractor.extractAudio(from: remote, id: memorySound.id,
+                                                                     maxDuration: Self.maxRecordingDuration)
+            memorySoundURLs[memorySound.id] = audio
+            await select(.memory(memorySound.id))
+        } catch {
+            failed()
+        }
+    }
+
+    var selectedMemorySound: MemorySound? {
+        guard case .memory(let id) = sound else { return nil }
+        return memorySounds.first { $0.id == id }
     }
 
     func volumeChanged() { soundPlayer?.volume = soundVolume }
@@ -2360,6 +2406,7 @@ final class MediaEditorModel: ObservableObject {
         case .none: soundURL = nil
         case .synth(let id): soundURL = try await SoundSynth.fileURL(for: id)
         case .recorded: soundURL = recordedURL
+        case .memory(let id): soundURL = memorySoundURLs[id]
         }
         let options = MediaComposer.Options(trimStart: trimStart, trimEnd: trimEnd, keepOriginalAudio: keepOriginalAudio,
                                             soundURL: soundURL, soundVolume: soundVolume)
@@ -2500,6 +2547,36 @@ struct MediaEditorView: View {
                 }
                 .padding(.horizontal)
             }
+            if !model.memorySounds.isEmpty {
+                Label(texts.memorySounds, systemImage: "play.rectangle.fill")
+                    .font(.footnote.weight(.semibold)).foregroundStyle(.white.opacity(0.8))
+                    .padding(.horizontal)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(model.memorySounds) { memorySound in
+                            let isLoading = model.loadingMemorySoundId == memorySound.id
+                            chip("@\(memorySound.authorPseudo)",
+                                 symbol: isLoading ? "arrow.down.circle" : "person.wave.2.fill",
+                                 selected: model.sound == .memory(memorySound.id)) {
+                                Task {
+                                    model.errorText = nil
+                                    await model.selectMemorySound(memorySound) { model.errorText = texts.memorySoundFailed }
+                                }
+                            }
+                            .disabled(model.loadingMemorySoundId != nil || model.isRecording)
+                            .overlay(alignment: .trailing) {
+                                if isLoading { ProgressView().tint(.white).padding(.trailing, 6) }
+                            }
+                        }
+                    }
+                    .padding(.horizontal)
+                }
+            }
+            if let credit = model.selectedMemorySound {
+                Text("\(texts.soundBy) @\(credit.authorPseudo)")
+                    .font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.8))
+                    .padding(.horizontal)
+            }
             if model.sound != .none {
                 HStack {
                     Image(systemName: "speaker.wave.1.fill")
@@ -2620,5 +2697,46 @@ private struct EditorPlayerView: UIViewRepresentable {
     final class PlayerContainerView: UIView {
         override static var layerClass: AnyClass { AVPlayerLayer.self }
         var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    }
+}
+
+
+/// Extrait le son d’une Memory (vidéo distante) dans un fichier .m4a local.
+enum MemorySoundExtractor {
+    static func extractAudio(from remoteURL: URL, id: String, maxDuration: Double) async throws -> URL {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("torpille-memory-sounds", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let safeId = id.components(separatedBy: CharacterSet.alphanumerics.inverted).joined()
+        let output = directory.appendingPathComponent(safeId.isEmpty ? UUID().uuidString : safeId).appendingPathExtension("m4a")
+        if FileManager.default.fileExists(atPath: output.path) { return output }
+
+        let (downloaded, _) = try await URLSession.shared.download(from: remoteURL)
+        let video = directory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mp4")
+        try FileManager.default.moveItem(at: downloaded, to: video)
+        defer { try? FileManager.default.removeItem(at: video) }
+
+        let asset = AVURLAsset(url: video)
+        guard try await !asset.loadTracks(withMediaType: .audio).isEmpty else {
+            throw TorpilleError.missingData("Cette Memory n’a pas de son.")
+        }
+        let duration = try await asset.load(.duration)
+        guard let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
+            throw TorpilleError.missingData("Export impossible.")
+        }
+        exporter.outputURL = output
+        exporter.outputFileType = .m4a
+        exporter.timeRange = CMTimeRange(start: .zero,
+                                         duration: CMTimeMinimum(duration, CMTime(seconds: maxDuration, preferredTimescale: 600)))
+        let box = UncheckedSendableBox(exporter)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            box.value.exportAsynchronously {
+                if box.value.status == .completed {
+                    continuation.resume()
+                } else {
+                    continuation.resume(throwing: box.value.error ?? TorpilleError.missingData("Export impossible."))
+                }
+            }
+        }
+        return output
     }
 }

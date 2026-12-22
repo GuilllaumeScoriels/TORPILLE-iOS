@@ -34,9 +34,12 @@ function server(directRecipientMode) {
     "./leaderboard-xp": require("./leaderboard-xp"),
     "./default-community": require("./default-community"),
     "./message-deletion": require("./message-deletion"),
+    "./global-leaderboard": require("./global-leaderboard"),
+    "./birthday-greetings": require("./birthday-greetings"),
     "./badge-state": require("./badge-state"),
     "./push-policy": require("./push-policy"),
     "./community-invitations": require("./community-invitations"),
+    "./email-directory": require("./email-directory"),
     "firebase-admin": {
       initializeApp() {}, auth: () => ({}), firestore: Object.assign(() => ({collection: name => ref(name)}), {Timestamp: {fromDate: value => value}}), storage: () => ({}),
       messaging: () => ({async sendEachForMulticast(payload) {

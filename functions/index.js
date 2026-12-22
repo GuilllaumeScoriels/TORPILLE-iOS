@@ -404,6 +404,7 @@ exports.cleanupProfileImagesOnAuthDelete = functionsV1
       const userRef = db.collection("users").doc(user.uid);
       await db.collection("contactDiscovery").doc(user.uid).delete();
       await db.collection("contactDiscoveryLimits").doc(user.uid).delete();
+      await deleteQueryMatches(db.collection("beerPlaceReviews").where("authorUid", "==", user.uid));
       const snapshot = await userRef.get();
       const photoUrl = snapshot.exists && typeof snapshot.data().photoUrl === "string" ?
         snapshot.data().photoUrl : "";
@@ -450,6 +451,37 @@ exports.reconcileUserEmailOnAuthCreate = functionsV1
         await db.recursiveDelete(reference);
       }
     });
+
+// Collection « email » : liste des e-mails des comptes, lisible seulement depuis
+// la console Firebase (règles : aucun accès client). Mise à jour à chaque
+// création/suppression de compte, et resynchronisée chaque nuit (comptes
+// existants, e-mails vérifiés ou modifiés).
+const emailDirectory = require("./email-directory").createEmailDirectory({db, admin});
+exports.syncEmailDirectoryOnAuthCreate = functionsV1
+    .region("europe-west1")
+    .auth.user()
+    .onCreate((user) => emailDirectory.upsertUser(user));
+exports.removeEmailDirectoryOnAuthDelete = functionsV1
+    .region("europe-west1")
+    .auth.user()
+    .onDelete((user) => emailDirectory.removeUser(user));
+exports.syncEmailDirectoryDaily = onSchedule(
+    {
+      region: "europe-west1",
+      schedule: "every day 04:17",
+      timeZone: "Europe/Brussels",
+      maxInstances: 1,
+      timeoutSeconds: 540,
+    },
+    async () => {
+      const result = await emailDirectory.syncAll();
+      console.log("Email directory synced", result);
+    },
+);
+exports.stripEmailFromUserProfile = onDocumentWritten(
+    {region: "europe-west1", document: "users/{uid}"},
+    (event) => emailDirectory.stripProfileEmail(event.data && event.data.after),
+);
 
 async function deleteFileFromStorageLocation(bucketName, storagePath) {
   if (!bucketName || !storagePath || typeof bucketName !== "string" || typeof storagePath !== "string") {
@@ -819,6 +851,8 @@ function reportReasonTitle(reason) {
       return "Spam";
     case "unwantedContent":
       return "Contenu non désiré";
+    case "copyright":
+      return "Droits d'auteur";
     default:
       return "Autre";
   }
@@ -1397,6 +1431,7 @@ async function deleteQueryMatches(query, options = {}) {
 
 async function deleteTopLevelReferencesForUser(uid) {
   const specifications = [
+    ["beerPlaceReviews", "authorUid"],
     ["friendRequests", "fromUid"],
     ["friendRequests", "toUid"],
     ["friendRemovals", "actorUid"],
@@ -2221,6 +2256,16 @@ const lifecycle = require("./community-lifecycle").createLifecycle({db, admin, H
 exports.leaveCommunity = onCall({region: "europe-west1"}, lifecycle.leave);
 const messageDeletion = require("./message-deletion").createMessageDeletion({db, admin, HttpsError, deleteStorageForMessage});
 exports.deleteMyMessage = onCall({region: "europe-west1"}, messageDeletion.deleteMyMessage);
+const globalLeaderboard = require("./global-leaderboard").createGlobalLeaderboard({db, HttpsError});
+exports.getGlobalLeaderboard = onCall({region: "europe-west1"}, globalLeaderboard.getGlobalLeaderboard);
+const birthdayGreetings = require("./birthday-greetings").createBirthdayGreetings({db, sendPushToUser});
+exports.sendBirthdayGreetings = onSchedule(
+    {region: "europe-west1", schedule: "every day 10:07", timeZone: "Europe/Paris", maxInstances: 1},
+    async () => {
+      const result = await birthdayGreetings.sendTodayGreetings();
+      console.log("sendBirthdayGreetings", result);
+    }
+);
 exports.recordCommunityMembershipEvent = onDocumentWrittenWithAuthContext({
   region: "europe-west1", document: "communities/{communityId}/members/{memberId}", retry: true,
 }, lifecycle.membershipChanged);

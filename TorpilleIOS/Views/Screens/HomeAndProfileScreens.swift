@@ -427,6 +427,7 @@ struct UserProfileScreen: View {
     @State private var lastNameDraft = ""
     @State private var pseudoDraft = ""
     @State private var birthDateDraft: Date?
+    @State private var showsBirthdayDraft = true
     @State private var sexDraft: ProfileSex?
     @State private var hasLoadedSexDraft = false
     @State private var cityDraft = ""
@@ -443,6 +444,7 @@ struct UserProfileScreen: View {
     @State private var isShowingPublicInformationSettings = false
     @State private var showsPasswordResetInfoNearButton = false
     @State private var blockedUserPendingUnblock: BlockedUser?
+    @State private var isShowingPhotoEditor = false
 
     let onEditProfile: () -> Void
     let onOpenGlobalLeaderboard: () -> Void
@@ -466,7 +468,8 @@ struct UserProfileScreen: View {
                     pseudo: pseudoDraft.isEmpty ? (vm.me?.pseudo ?? "") : pseudoDraft,
                     xpTotal: vm.me?.effectiveTotalXP ?? 0,
                     photoURL: vm.me?.photoUrl,
-                    imageData: selectedPhotoData
+                    imageData: selectedPhotoData,
+                    onPhotoTap: { isShowingPhotoEditor = true }
                 )
 
                 profileFormCard
@@ -692,6 +695,13 @@ struct UserProfileScreen: View {
         .sheet(isPresented: $isShowingFriends) {
             FriendsSheet(vm: vm)
         }
+        .fullScreenCover(isPresented: $isShowingPhotoEditor) {
+            ProfilePhotoEditorView(photoURL: vm.me?.photoUrl, imageData: selectedPhotoData) { data in
+                selectedPhotoData = data
+                savePhotoNow()
+            }
+            .environmentObject(languageService)
+        }
         .navigationDestination(isPresented: $isShowingPublicInformationSettings) {
             PublicInformationSettingsScreen(
                 vm: vm,
@@ -711,6 +721,27 @@ struct UserProfileScreen: View {
         .padding()
         .background(Color(.secondarySystemGroupedBackground))
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    /// Enregistre tout de suite la nouvelle photo (recadrée ou changée).
+    private func savePhotoNow() {
+        Task {
+            isSavingProfile = true
+            let didSave = await vm.saveProfile(
+                firstName: firstNameDraft,
+                lastName: lastNameDraft,
+                pseudo: pseudoDraft,
+                birthDate: birthDateDraft,
+                sex: sexDraft,
+                city: cityDraft,
+                bio: bioDraft,
+                imageData: selectedPhotoData,
+                profileIcon: nil,
+                acceptsTerms: acceptsTermsDraft
+            )
+            isSavingProfile = false
+            if didSave { selectedPhotoData = nil }
+        }
     }
 
     private var saveProfileButton: some View {
@@ -787,15 +818,19 @@ struct UserProfileScreen: View {
 
             HStack {
                 Spacer()
-                ProfileAvatarView(
-                    photoURL: vm.me?.photoUrl,
-                    profileIcon: selectedProfileIcon,
-                    imageData: selectedPhotoData
-                )
+                Button {
+                    isShowingPhotoEditor = true
+                } label: {
+                    ProfileAvatarView(
+                        photoURL: vm.me?.photoUrl,
+                        profileIcon: selectedProfileIcon,
+                        imageData: selectedPhotoData
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(languageService.phrase("Voir la photo de profil en grand"))
                 Spacer()
             }
-
-            ProfilePhotoPicker(selectedImageData: $selectedPhotoData)
 
             if selectedPhotoData == nil && vm.me?.photoUrl?.isEmpty != false {
                 ProfileIconPicker(selectedIcon: $selectedProfileIcon)
@@ -848,6 +883,15 @@ struct UserProfileScreen: View {
                     in: ...Date(),
                     displayedComponents: .date
                 )
+
+                Toggle(languageService.phrase("Afficher 🎂 à côté de mon pseudo le jour de mon anniversaire"), isOn: Binding(
+                    get: { showsBirthdayDraft },
+                    set: { newValue in
+                        showsBirthdayDraft = newValue
+                        Task { try? await BirthdayDirectory.setShowsMyBirthday(newValue) }
+                    }
+                ))
+                .font(.subheadline)
             }
 
             TextField(languageService.phrase("Ville de domiciliation"), text: $cityDraft)
@@ -880,6 +924,7 @@ struct UserProfileScreen: View {
         if cityDraft.isEmpty { cityDraft = profile.city ?? "" }
         if bioDraft.isEmpty { bioDraft = profile.bio ?? "" }
         if birthDateDraft == nil { birthDateDraft = profile.birthDate?.dateValue() }
+        showsBirthdayDraft = profile.showsBirthday ?? true
         if !hasLoadedSexDraft {
             sexDraft = profile.sex
             hasLoadedSexDraft = true
@@ -942,7 +987,7 @@ private struct PublicInformationSettingsScreen: View {
             Section {
                 Button {
                     vm.savePublicSettings(
-                        languageCode: languageService.extraLanguage?.code ?? languageService.effectiveLanguage.rawValue,
+                        languageCode: languageService.resolvedExtraLanguage?.code ?? languageService.effectiveLanguage.rawValue,
                         isLanguagePublic: isLanguagePublic,
                         isLeaderboardPublic: isLeaderboardPublic
                     )
@@ -1504,12 +1549,27 @@ struct GlobalLeaderboardScreen: View {
 
             filtersSection
 
+            myRankSection
+
             if vm.players.isEmpty {
-                emptyStateSection
+                if vm.isLoading {
+                    Section { ProgressView().frame(maxWidth: .infinity) }
+                } else {
+                    emptyStateSection
+                }
             } else {
                 leaderboardSection
             }
+
+            if let loadError = vm.loadError {
+                Section {
+                    Text(languageService.localizedRuntimeMessage(loadError))
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
+            }
         }
+        .refreshable { vm.reload() }
         .scrollContentBackground(.hidden)
         .background(Color(.systemBackground))
         .navigationTitle(languageService.text(.leaderboard))
@@ -1639,14 +1699,43 @@ struct GlobalLeaderboardScreen: View {
         }
     }
 
-    private var leaderboardSection: some View {
-        Section(languageService.phrase("Joueurs")) {
-            ForEach(Array(vm.players.enumerated()), id: \.element.id) { index, player in
+    /// Mon rang parmi tous les joueurs (ou dans les communautés filtrées).
+    @ViewBuilder
+    private var myRankSection: some View {
+        if let me = vm.leaderboard.me {
+            Section(languageService.phrase("Ton classement")) {
                 HStack(spacing: 12) {
-                    Text("#\(index + 1)")
+                    Text("#\(me.rank)")
+                        .font(.title3.weight(.black))
+                        .frame(minWidth: 56, minHeight: 56)
+                        .background(ActionAccent.meadow.tint.opacity(0.16))
+                        .clipShape(Circle())
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("\(languageService.phrase("Rang")) \(me.rank) / \(vm.leaderboard.totalPlayers)")
+                            .font(.headline)
+                        Text(languageService.xpInCommunityLabel(me.xp))
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(.vertical, 4)
+                Text(languageService.phrase("Seuls le top 10 et ton propre rang sont visibles."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var leaderboardSection: some View {
+        Section(languageService.phrase("Top 10 des torpilleurs")) {
+            ForEach(Array(vm.players.enumerated()), id: \.element.id) { index, player in
+                let rank = vm.rank(of: player) > 0 ? vm.rank(of: player) : index + 1
+                HStack(spacing: 12) {
+                    Text("#\(rank)")
                         .font(.headline)
                         .frame(width: 46, height: 46)
-                        .background((index == 0 ? ActionAccent.gold.tint : ActionAccent.ocean.tint).opacity(0.14))
+                        .background((rank == 1 ? ActionAccent.gold.tint : ActionAccent.ocean.tint).opacity(0.14))
                         .clipShape(Circle())
 
                     Button {
@@ -1666,7 +1755,7 @@ struct GlobalLeaderboardScreen: View {
                     .buttonStyle(.plain)
 
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(player.pseudo)
+                        Text(player.uid == vm.currentUserId ? "\(player.pseudo) (\(languageService.phrase("toi")))" : player.pseudo)
                             .font(.headline)
                         Text(languageService.xpInCommunityLabel(Int64(vm.displayedXP(for: player))))
                             .font(.subheadline)
