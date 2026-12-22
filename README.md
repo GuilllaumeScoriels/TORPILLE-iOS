@@ -2,9 +2,18 @@
 
 **Version 1.0.12 (build 24)**
 
+[![functions tests](https://github.com/GuilllaumeScoriels/TORPILLE-iOS/actions/workflows/functions.yml/badge.svg)](https://github.com/GuilllaumeScoriels/TORPILLE-iOS/actions/workflows/functions.yml)
+
 A native social application built with **Swift and SwiftUI**, featuring communities, multimedia messaging, and location sharing.
 
-[Android version](https://github.com/GuilllaumeScoriels/APK_TORPILLE) · [App Store listing](https://apps.apple.com/fr/app/torpille/id6761060711)
+**[Download on the App Store](https://apps.apple.com/fr/app/torpille/id6761060711)** · [Android version](https://github.com/GuilllaumeScoriels/APK_TORPILLE)
+
+<p>
+  <img src="docs/images/home.png" width="240" alt="Home screen: profile, quick actions and communities">
+  <img src="docs/images/chat.png" width="240" alt="Community chat with text and video messages">
+</p>
+
+*Promotional previews with fictional users.*
 
 ## Features
 
